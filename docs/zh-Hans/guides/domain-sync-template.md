@@ -63,13 +63,26 @@ pub async fn list(ExtractAuthInfo(auth): ExtractAuthInfo,
 // mod.rs: .route("/get/list", post(list::list)) ...
 ```
 
-**第 5 层 · 测试** `tests/rust/tests/area/area_domain_test.rs`：起一个真实（或
-testcontainers）Postgres，调用路由做 list/get/add/update/delete 冒烟，校验软删除
-与乐观锁自增。
+**第 5 层 · 测试** `tests/rust/tests/area/area_domain_test.rs`：纯编译期与元数据
+断言（校验表名与 `hidden_flag` / `version` 列），无需数据库连接。需要真实
+数据库的集成测试位于 `tests/rust/tests/*_db_test.rs` 与
+`write_validation_test.rs`：未设置 `GCS_TEST_DB` 时跳过，**设置后连不上
+Postgres 直接失败（fail-closed）**；依赖 Redis 的测试（`redis_cache_db` 及
+`api_db` 的 OAuth 会话断言）在设置 `GCS_TEST_REDIS` 时同样 fail-closed
+（未设置时降级并打印提示）；`res_db` 在 `GCS_TEST_DB` 开启时需要 MinIO，由
+本地 `tests/docker/docker-compose.e2e.yml` 全栈运行，CI 的 `DB integration`
+job 不运行它。
 
 ## 检查清单
 
 - [ ] 实体经 `impl_safe_operation!` 获得软删除 + 乐观锁
+- [ ] 与列比较的整数带该列的 Rust 类型（`-1i64` / `0i32`）：sqlx 按 SQL 文本
+  缓存预编译语句，同一句 SQL 背后出现两种宽度会在连接池的连接上失败——
+  `source_guard` 测试拒绝裸字面量
+- [ ] 分页端点统一经 `Pagination::resolve()` 取窗口，不自行截断 `size` 或计算
+  偏移；排序键按 Java `List<String>` 解析，未知键忽略
+- [ ] 真库用例在同库顺序运行下成立：用自增 id 播种前先对齐序列；用例依赖的表
+  自己建，不指望排在前面的二进制恰好建过
 - [ ] DTO 在 `utils` 包，业务层不直接返回 sea-orm `Model`
 - [ ] 路由统一用 `ExtractAuthInfo` + `CommonResponse`
 - [ ] 冒烟测试覆盖至少 list/get/add/update/delete 五个路径

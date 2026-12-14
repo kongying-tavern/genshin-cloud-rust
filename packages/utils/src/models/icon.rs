@@ -1,41 +1,43 @@
 use serde::{Deserialize, Serialize};
 
-use crate::models::Pagination;
+use crate::models::{Pagination, marker::jackson};
 
-/// 图标基础请求模型
+/// 图标基础请求模型（Java `IconVo` 字段全部可空，显式 `null` 等价于缺省）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IconBaseRequest {
-    /// 图标标签（Java `IconVo.tag` / 最新前端契约；旧前端用 `name`，
-    /// serde alias 兼容历史调用方）。
-    #[serde(alias = "name")]
-    pub tag: String,
-    /// 图标 URL（Java `IconVo.url` 可缺省；缺省落空串，避免 422）
-    #[serde(default)]
-    pub url: String,
+    /// 图标标签（Java `IconVo.tag` 可空，由函数层按 `StrUtil.isBlank` 校验；
+    /// 旧前端用 `name`，serde alias 兼容历史调用方）。
+    #[serde(default, alias = "name", deserialize_with = "jackson::optional_string")]
+    pub tag: Option<String>,
+    /// 图标 URL（Java `IconVo.url` 可空：新增缺省落空串，更新缺省保持原值）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub url: Option<String>,
     /// 图标分类 ID 列表（Java IconDto.typeIdList / 前端契约）：写入
-    /// icon_type_link；此前 Rust 侧缺失该字段，前端归类被静默丢弃。
-    #[serde(default)]
+    /// icon_type_link；更新缺省 / null 时不改动现有关联。
+    #[serde(default, deserialize_with = "jackson::optional_id_list")]
     pub type_id_list: Option<Vec<i64>>,
     /// 多分辨率 URL 变体（透传存储 `url_variants` jsonb 列）
     #[serde(default)]
     pub url_variants: Option<serde_json::Value>,
-    /// 图标描述（透传存储 `description` 列）
-    #[serde(default)]
+    /// 图标描述（新增缺省落空串，更新缺省保持原值）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub description: Option<String>,
 }
 
 /// 新增图标请求
 pub type IconAddRequest = IconBaseRequest;
 
-/// 更新图标请求
+/// 更新图标请求（Java `IconVo`：`id` / `version` 及业务字段全部可空）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IconUpdateRequest {
     /// 图标 ID
-    pub id: i64,
-    /// 乐观锁版本号
-    pub version: i64,
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
+    pub id: Option<i64>,
+    /// 乐观锁版本号（携带时按客户端版本条件更新，缺省时沿用库内当前版本）
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
+    pub version: Option<i64>,
     /// 基础图标信息
     #[serde(flatten)]
     pub base: IconBaseRequest,

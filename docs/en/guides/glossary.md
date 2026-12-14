@@ -95,6 +95,17 @@ shape can evolve without coupling to the schema.
 entry points; every axum handler in `routes/api/<domain>/` is a thin wrapper
 that parses the request and delegates to one.
 
+- **Response envelope** (`CommonResponse`, `packages/utils/src/models/wrapper.rs`)
+
+is the Java `R<T>` wire shape `{error, errorStatus, errorData, message, data,
+users, time}`: a success always carries `message: "成功"`, and `users` is the
+
+user mini-table that only some endpoints fill. List endpoints take a
+
+`Pagination` (`current` + `size`, defaulting to page 1 of 10) and answer with
+
+the Java `PageListVo` `{record, total, size}`. See the [API reference](./api-reference.md#response-envelope).
+
 - **Java parity comments** (`/// 对应 Java ...`) appear at the top of most
 
 functions and are the authoritative cross-reference when a behavior looks

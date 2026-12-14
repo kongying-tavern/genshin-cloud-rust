@@ -4,11 +4,19 @@
 #   docker compose -f tests/docker/docker-compose.e2e.yml up -d
 #
 # Provides PostgreSQL + MinIO + Redis for the DB-backed tests in tests/rust/.
-# Tests are gated on the GCS_TEST_DB env var (not #[ignore]): set it locally
-# with `GCS_TEST_DB=1 DB_PASSWORD=genshin_map cargo test --test user_db` (Redis
-# and MinIO are optional — the backend degrades gracefully without them). The
-# CI `integration` job provisions the same Postgres + Redis automatically
-# (only MinIO stays local-only).
+# Tests are gated on env vars (not #[ignore]) and fail closed when enabled:
+#   - GCS_TEST_DB=1: Postgres is required (connection failures panic instead of
+#     skipping), e.g.
+#     `GCS_TEST_DB=1 DB_PASSWORD=genshin_map cargo test -p genshin-cloud-tests --test user_db`.
+#   - GCS_TEST_REDIS=1: Redis is required for `redis_cache_db` and `api_db`'s
+#     OAuth session assertions (missing/unreachable Redis panics instead of
+#     degrading).
+#   - `res_db` requires MinIO (`MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` /
+#     `MINIO_BASE_URL`) whenever `GCS_TEST_DB=1` is set — run it against this
+#     full compose stack (not in CI).
+# The CI `DB integration` job provisions Postgres + Redis with both
+# `GCS_TEST_DB=1` and `GCS_TEST_REDIS=1` and excludes `res_db` (MinIO stays
+# local-only).
 
 services:
   postgres:

@@ -6,7 +6,7 @@
 //! bytes. Cached at the result level — warm requests do no DB scan.
 
 use anyhow::Result;
-use sea_orm::{ColumnTrait, QueryFilter};
+use sea_orm::{ColumnTrait, QueryFilter, QueryOrder};
 use serde::Serialize;
 
 use _database::{
@@ -57,12 +57,22 @@ pub async fn do_all_bin(db: &DatabaseConnectionMap, _auth: AuthInfo) -> Result<V
 async fn tag_result(db: &DatabaseConnectionMap) -> Result<ResultEntry> {
     let entries = get_result_cached(db, "tag:result".into(), async {
         let db = &db.pg_conn;
-        let tags = tag_model::Entity::find_safety().all(db).await?;
+        // 主键升序：无 ORDER BY 时行序取决于物理布局，同一份数据在不同进程 /
+        // VACUUM 之后可能不同，blob 的 MD5 会无故漂移。
+        let tags = tag_model::Entity::find_safety()
+            .order_by_asc(tag_model::Column::Id)
+            .all(db)
+            .await?;
 
         // typeIdList per tag (tag_type_link is keyed by tag_name).
         let mut type_map: std::collections::BTreeMap<String, Vec<i64>> =
             std::collections::BTreeMap::new();
-        for link in ttl_model::Entity::find_safety().all(db).await? {
+        // 关联行按主键（插入顺序）升序，typeIdList 的元素顺序才是确定的。
+        for link in ttl_model::Entity::find_safety()
+            .order_by_asc(ttl_model::Column::Id)
+            .all(db)
+            .await?
+        {
             type_map
                 .entry(link.tag_name)
                 .or_default()

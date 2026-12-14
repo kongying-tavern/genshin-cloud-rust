@@ -40,6 +40,24 @@ pub enum MarkerLinkageLinkAction {
     Equivalent,
 }
 
+impl MarkerLinkageLinkAction {
+    /// 对应 Java `LinkActionEnum.find(String)`：仅识别已知枚举名，
+    /// 未知值、空白串返回 `None`。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "TRIGGER" => Some(Self::Trigger),
+            "TRIGGER_ALL" => Some(Self::TriggerAll),
+            "TRIGGER_ANY" => Some(Self::TriggerAny),
+            "RELATED" => Some(Self::Related),
+            "DIRECTED" => Some(Self::Directed),
+            "PATH_UNI_DIR" => Some(Self::PathUniDir),
+            "PATH_BI_DIR" => Some(Self::PathBiDir),
+            "EQUIVALENT" => Some(Self::Equivalent),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "i32", db_type = "Integer")]
 pub enum MarkerPunctuateStatus {

@@ -6,7 +6,7 @@
 use anyhow::Result;
 use chrono::Utc;
 
-use sea_orm::{ActiveValue::Set, ColumnTrait, QueryFilter, QueryOrder, QuerySelect, prelude::*};
+use sea_orm::{ActiveValue::Set, ColumnTrait, QueryFilter, QuerySelect, prelude::*};
 
 use _utils::{
     errors::DomainError,
@@ -25,7 +25,7 @@ use _database::{
     models::{area::item_area_public as iap_model, item::item as item_model},
 };
 
-use super::item::{item_to_vo, marker_count_map, type_id_map};
+use super::item::type_id_map;
 
 /// 批量添加上限（防恶意大列表）。
 const MAX_BATCH: usize = 1000;
@@ -33,7 +33,8 @@ const MAX_BATCH: usize = 1000;
 /// `POST /item_common/get/list`
 ///
 /// 列出公用物品：分页查询 `item_area_public` 关联表，组合 item 信息。
-/// 响应为 `ItemAreaPublicVo`（ItemVO + itemId），与前端 ItemAreaPublicVo 契约一致。
+/// 响应为 `ItemAreaPublicVo`（Java `ItemAreaPublicVo` 字段集），与前端契约一致。
+/// Java `ItemCommonController.listCommonItem` 不追加 `users`。
 pub async fn do_get_list(
     db: &DatabaseConnectionMap,
     _auth: AuthInfo,
@@ -41,15 +42,17 @@ pub async fn do_get_list(
 ) -> Result<CommonResponse<ItemAreaPublicListResponse>> {
     let db = &db.pg_conn;
 
-    let size = payload.size.unwrap_or(10).min(200) as u64;
-    let current = payload.current.unwrap_or(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java ItemSearchDto 继承 PageSearchDto：current=0、size=10；
+    // MyBatis-Plus `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限
+    // 封顶，登记偏离）。
+    let win = payload.resolve();
 
     let total = iap_model::Entity::find_safety().clone().count(db).await?;
+    // Java ItemCommonService.listCommonItem：分页查询没有 ORDER BY，取到当前页
+    // 后在内存里按 id 升序排。此前 Rust 侧按 id 倒序取页，行集与 Java 不同。
     let links = iap_model::Entity::find_safety()
-        .order_by(iap_model::Column::Id, sea_orm::Order::Desc)
-        .limit(size)
-        .offset(offset)
+        .limit(win.limit)
+        .offset(win.offset)
         .all(db)
         .await?;
 
@@ -65,22 +68,42 @@ pub async fn do_get_list(
         }
     }
 
-    let mut arr = Vec::with_capacity(links.len());
     let type_map = type_id_map(db).await?;
-    let icon_tag_map = super::icon::icon_tag_map(db).await?;
-    let count_map = marker_count_map(db).await?;
-    for link in links {
-        if let Some(it) = by_id.get(&link.item_id) {
-            arr.push(ItemAreaPublicVo {
-                item_id: it.id,
-                item: item_to_vo(it, &type_map, &icon_tag_map, &count_map),
-            });
-        }
+    let mut arr = Vec::with_capacity(links.len());
+    for link in &links {
+        let Some(it) = by_id.get(&link.item_id) else {
+            continue;
+        };
+        arr.push(ItemAreaPublicVo {
+            // 关联行自身的字段（Java：id / version / updaterId / updateTime 不被物品行覆盖）
+            version: link.version,
+            id: link.id,
+            updater_id: link.updater_id,
+            update_time: link
+                .update_time
+                .map(|dt| dt.and_utc().timestamp_millis() as f64),
+            // 物品行字段；creatorId 为空才回退关联行（Java copyNotNull 语义）
+            creator_id: it.creator_id.or(link.creator_id),
+            create_time: it.create_time.and_utc().timestamp_millis() as f64,
+            item_id: it.id,
+            name: it.name.clone(),
+            area_id: it.area_id,
+            default_refresh_time: it.default_refresh_time,
+            default_content: it.default_content.clone(),
+            default_count: it.default_count,
+            icon_id: it.icon_id,
+            icon_style_type: it.icon_style_type,
+            hidden_flag: it.hidden_flag,
+            sort_index: it.sort_index,
+            special_flag: it.special_flag.map(|v| v as i64),
+            type_id_list: type_map.get(&it.id).cloned().unwrap_or_default(),
+        });
     }
+    arr.sort_by_key(|vo| vo.id);
 
     let resp = ItemAreaPublicListResponse {
         total: total as i64,
-        size: size as i64,
+        size: win.size,
         items: arr,
     };
     Ok(CommonResponse::new(Ok(resp)))
@@ -161,7 +184,9 @@ pub async fn do_add(
 
 /// `DELETE /item_common/delete/{itemId}`
 ///
-/// 对齐 Java：按 item_id 软删 `item_area_public` 关联行（不动 item 表）。
+/// 对齐 Java `ItemCommonService.deleteCommonItem:128-131`：按 item_id 软删
+/// 未删除的 `item_area_public` 关联行（不动 item 表），返回 `rows_affected == 1`
+/// （不存在或已删均返回 `false`）。
 pub async fn do_delete(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -169,14 +194,27 @@ pub async fn do_delete(
 ) -> Result<CommonResponse<bool>> {
     auth.require_non_anonymous()?;
     let pg = &db.pg_conn;
-    iap_model::Entity::update_many()
+    let now = Utc::now().naive_utc();
+    let res = iap_model::Entity::update_many()
         .col_expr(
             iap_model::Column::DelFlag,
             sea_orm::sea_query::Expr::value(true),
         )
+        .col_expr(
+            iap_model::Column::UpdaterId,
+            sea_orm::sea_query::Expr::value(Some(auth.info.id)),
+        )
+        .col_expr(
+            iap_model::Column::UpdateTime,
+            sea_orm::sea_query::Expr::value(Some(now)),
+        )
         .filter(iap_model::Column::ItemId.eq(id))
+        .filter(iap_model::Column::DelFlag.eq(false))
         .exec(pg)
         .await?;
-    super::binary_doc::invalidate_item_doc_cache(db).await;
-    Ok(CommonResponse::new(Ok(true)))
+    let deleted = res.rows_affected == 1;
+    if res.rows_affected > 0 {
+        super::binary_doc::invalidate_item_doc_cache(db).await;
+    }
+    Ok(CommonResponse::new(Ok(deleted)))
 }

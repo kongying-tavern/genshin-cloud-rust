@@ -34,9 +34,21 @@ pub struct BinaryMd5Vo {
 /// lowercase-hex MD5 of the compressed payload.
 ///
 /// Returns `(compressed_bytes, md5_hex)`.
+///
+/// **字段顺序固定为 key 字母序**：Java 侧用 fastjson2
+/// `JSON.toJSONString(..., defaultWriteFeatures)`，其默认输出顺序即字母序；
+/// Rust 若按结构体声明序输出，同一份数据两端的 JSON 字节序不同，档案 md5
+/// 必然不同、且结构体字段增删会静默改变所有分页的 md5。这里先转
+/// `serde_json::Value`（默认 map 是 `BTreeMap`）再序列化，得到确定的字母序。
+///
+/// 注意：字段序一致并不使两端 md5 相等 —— Java `ItemVo.createTime` 是
+/// `String`（历史数据里偶有数字）、GZIP 实现与压缩级别也不同。因此 md5
+/// **只保证同一实现内稳定**，不可跨实现复用为缓存键（见
+/// docs/*/guides/sync-with-java-roadmap.md 的刻意偏差清单）。
 pub fn serialize_compress_md5<T: Serialize>(data: &T) -> anyhow::Result<(Vec<u8>, String)> {
-    // 1. Serialize to JSON (UTF-8)
-    let json = serde_json::to_vec(data)?;
+    // 1. Serialize to JSON (UTF-8)，key 字母序。
+    let value = serde_json::to_value(data)?;
+    let json = serde_json::to_vec(&value)?;
 
     // 2. GZIP compress
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());

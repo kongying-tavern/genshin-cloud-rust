@@ -39,8 +39,11 @@ for i in range(4):
     M.append(pr["data"]["id"] if isinstance(pr.get("data"), dict) else pr["data"])
 
 section("D-1 link creates group")
+# Java stores linkAction verbatim and its graph builder skips blank/unknown
+# actions, so the frontend always sends one (PaintMarkerLink defaults to
+# TRIGGER). Do the same, otherwise the D-7 graph checks have nothing to read.
 st, pr = call("POST", "/api/marker_link/link", token=punctuate, body=[
-    {"fromId": M[0], "toId": M[1]}])
+    {"fromId": M[0], "toId": M[1], "linkAction": "TRIGGER"}])
 check("link 200", st == 200 and isinstance(pr, dict) and not pr.get("error"), str(pr)[:150])
 grp1 = pr.get("data")
 check("link returns groupId", isinstance(grp1, str) and grp1, str(pr)[:150])
@@ -65,8 +68,8 @@ section("D-2 cross-group merge")
 # Java 合并语义：link 提交的是「合并后的整组边」——先取旧组边再连同新边一起提交，
 # 后端 patch 会给整组重新分配 groupId（只提交单边会按契约丢弃旧组其余边）。
 st, pr = call("POST", "/api/marker_link/link", token=punctuate, body=[
-    {"fromId": M[0], "toId": M[1]},
-    {"fromId": M[1], "toId": M[2]},
+    {"fromId": M[0], "toId": M[1], "linkAction": "TRIGGER"},
+    {"fromId": M[1], "toId": M[2], "linkAction": "TRIGGER"},
 ])
 check("second link 200", st == 200 and isinstance(pr, dict) and not pr.get("error"), str(pr)[:150])
 grp = pr.get("data")

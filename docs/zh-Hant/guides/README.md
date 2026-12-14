@@ -18,7 +18,7 @@ functions → router` 自底向上分層，逐層單向依賴。
 | ORM | `sea-orm` 2.x（PostgreSQL，經 `sqlx`，`runtime-tokio-rustls`） |
 | 緩存 | `redis` 1.x |
 | 對象存儲 | `minio` 0.4 |
-| 鑑權 | `jsonwebtoken` 10 + `bcrypt` 0.19 |
+| 鑑權 | `jsonwebtoken` 12 + `bcrypt` 0.19 |
 | 運行時 | `tokio`（`full`） |
 | 日誌 | `tracing` + `tracing-subscriber` |
 | TLS | `rustls` 0.23 + `ring`（已剝離 `aws-lc-rs`） |
@@ -47,9 +47,10 @@ just ci            # fmt-check + clippy + check + test（CI 等價）
 packages/
   utils/      通用工具、DTO/VO、SafeEntityTrait 宏
   database/   sea-orm 實體（按域組織於 src/models/<domain>/）
+  migration/  sea-orm 資料庫遷移工具（_migration，依賴 database）
   functions/  業務邏輯層（src/functions/api/<domain>.rs）
   router/     axum 路由與中間件（src/routes/api/<domain>/）
-tests/rust/   端到端冒煙測試（按域組織）
+tests/rust/   單元、契約與真庫整合測試
 ```
 
 ## 提交規範

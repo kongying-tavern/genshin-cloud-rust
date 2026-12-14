@@ -17,16 +17,24 @@ use rsa::{
 use crate::errors::DomainError;
 use crate::models::SysUserVO;
 
+/// HMAC key pair for `secret`. jsonwebtoken 12 returns a `Result` here because
+/// it rejects an empty secret; `jwt_secret_raw` already guarantees a non-empty
+/// value (and `main` refuses to start with a missing or short one), so an
+/// error means the environment is unusable and failing fast is right.
+fn hmac_keys(secret: &str) -> (EncodingKey, DecodingKey) {
+    let encoding = EncodingKey::from_secret(secret.as_bytes())
+        .expect("JWT_SECRET must not be empty (see .env.example)");
+    let decoding = DecodingKey::from_secret(secret.as_bytes())
+        .expect("JWT_SECRET must not be empty (see .env.example)");
+    (encoding, decoding)
+}
+
 pub static JWT_SECRET: Lazy<(EncodingKey, DecodingKey)> = Lazy::new(|| {
-    // jsonwebtoken v10 requires an explicit process-level CryptoProvider.
+    // jsonwebtoken requires an explicit process-level CryptoProvider.
     // Install the rust_crypto (ring-based) provider before any JWT operation.
     let _ = DEFAULT_PROVIDER.install_default();
 
-    let key = jwt_secret_raw();
-    (
-        EncodingKey::from_secret(key.as_bytes()),
-        DecodingKey::from_secret(key.as_bytes()),
-    )
+    hmac_keys(&jwt_secret_raw())
 });
 
 /// The raw JWT secret (env `JWT_SECRET`, **required**). There is deliberately
@@ -47,7 +55,28 @@ pub fn jwt_secret_raw() -> String {
 /// When set, tokens are signed with RS256 and the JWKS endpoint publishes the
 /// RSA public key. When unset, the workspace stays on HS256.
 pub fn jwt_rsa_private_key_pem() -> Option<String> {
-    std::env::var("JWT_RSA_PRIVATE_KEY_PEM").ok()
+    std::env::var("JWT_RSA_PRIVATE_KEY_PEM")
+        .ok()
+        .map(|v| decode_pem_escapes(&v))
+}
+
+/// Undo the `\n` escaping a single-line env file forces on a PEM.
+///
+/// Docker compose's `env_file` cannot carry a multi-line value, so a PEM there
+/// has to be written on one line with `\n` escapes — and what the process
+/// receives is the two characters `\` + `n`, not a newline. Parsing that fails,
+/// and the signing layer silently keeps using HS256 while the deployment looks
+/// healthy (the JWKS just answers `{"keys":[]}`). Decoding here means either
+/// spelling works, and no wrapper script is needed to make a compose deployment
+/// actually use RSA.
+///
+/// Only the escape sequence is rewritten, so a real multi-line PEM passes
+/// through untouched; stray literal backslashes elsewhere are left alone.
+fn decode_pem_escapes(value: &str) -> String {
+    if !value.contains("\\n") {
+        return value.to_string();
+    }
+    value.replace("\\n", "\n")
 }
 
 /// Historical RSA **public** key PEMs (env `JWT_RSA_VERIFY_KEYS`, optional).
@@ -60,6 +89,8 @@ pub fn jwt_rsa_verify_keys() -> Vec<String> {
     let Some(v) = std::env::var("JWT_RSA_VERIFY_KEYS").ok() else {
         return Vec::new();
     };
+    // Each entry may carry the same `\n` escaping as the private key above.
+    let v = decode_pem_escapes(&v);
     v.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -80,7 +111,7 @@ fn accept_alg(alg: Algorithm) -> bool {
     // pure-HS256 deployment keeps working, and JWT_ACCEPT_HS256=true forces
     // acceptance even in RSA mode (local/dev).
     if alg == Algorithm::HS256 {
-        !is_rsa_signing() || std::env::var("JWT_ACCEPT_HS256").as_deref() == Ok("true")
+        !is_rsa_signing() || crate::env_flags::env_flag("JWT_ACCEPT_HS256")
     } else {
         true
     }
@@ -118,8 +149,7 @@ static JWT_KEYS: Lazy<JwtKeys> = Lazy::new(|| {
     let _ = DEFAULT_PROVIDER.install_default();
 
     let hmac = jwt_secret_raw();
-    let encoding_hmac = EncodingKey::from_secret(hmac.as_bytes());
-    let decoding_hmac = DecodingKey::from_secret(hmac.as_bytes());
+    let (encoding_hmac, decoding_hmac) = hmac_keys(&hmac);
 
     let Some(pem) = jwt_rsa_private_key_pem() else {
         return JwtKeys {
@@ -332,7 +362,16 @@ pub async fn generate_token(
         token_type: Some(token_type.to_string()),
     };
 
-    encode(&Header::new(jwt_alg()), &claims, encoding_key()).context("Failed to encode token")
+    let mut header = Header::new(jwt_alg());
+    // RFC 7515 §4.1.4：本仓库的 `/.well-known/jwks.json` 每把 RSA 钥匙都带
+    // `kid`（当前签名钥恒为 v1），签发头必须携带同一把钥匙的 kid，外部校验方
+    // 才能按 kid 选钥（Spring 生态的校验端忽略 kid，多出的头参数不影响）。
+    // HS256 模式不发布 JWKS（HMAC 共享密钥不入 JWKS），头不带 kid。
+    if is_rsa_signing() {
+        header.kid = Some(rsa_kid(0));
+    }
+
+    encode(&header, &claims, encoding_key()).context("Failed to encode token")
 }
 
 pub async fn verify_token(token: &str) -> Result<Claims> {
@@ -355,4 +394,56 @@ pub async fn verify_token(token: &str) -> Result<Claims> {
         "Invalid token: {}",
         last_err.map(|e| e.to_string()).unwrap_or_default()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// HS256 模式（未配置 RSA）：JWKS 为空集、头不带 `kid`
+    ///（HMAC 共享密钥不入 JWKS，没有可供引用的 kid）。
+    /// 本用例所在进程未设 `JWT_RSA_PRIVATE_KEY_PEM`，JWT_KEYS 首次访问即在
+    /// 此形态下初始化——因此同进程不能有其他触及 JWT_KEYS 的用例。
+    #[tokio::test]
+    async fn hs256_tokens_carry_no_kid() {
+        // SAFETY: 单线程测试进程，JWT_KEYS 首次访问前设置环境变量。
+        unsafe {
+            std::env::set_var("JWT_SECRET", "jwt-kid-test-secret-0123456789abcd");
+        }
+        let token = generate_token(
+            Utc::now(),
+            7,
+            Uuid::new_v4(),
+            "access",
+            chrono::Duration::days(1),
+        )
+        .await
+        .expect("sign hs256 token");
+        let header = jsonwebtoken::decode_header(&token).expect("decode header");
+        assert_eq!(header.alg, Algorithm::HS256);
+        assert_eq!(header.kid, None, "HS256 mode publishes no JWKS, no kid");
+        let claims = verify_token(&token).await.expect("verify hs256 token");
+        assert_eq!(claims.sub, 7);
+    }
+
+    /// compose `env_file` 只能放单行值，PEM 于是写成字面 `\n` 转义。未解码时
+    /// 后端收到的不是换行而是两个字符，解析必然失败并静默留在 HS256——线上
+    /// 就是这么跑了很久：JWKS 是空集，却没有任何请求失败。
+    #[test]
+    fn pem_newline_escapes_are_decoded() {
+        let escaped = "-----BEGIN PRIVATE KEY-----\\nMIIEv\\n-----END PRIVATE KEY-----";
+        let decoded = decode_pem_escapes(escaped);
+        assert!(
+            decoded.contains('\n'),
+            "escaped PEM must regain real newlines"
+        );
+        assert!(!decoded.contains("\\n"), "no escape may survive");
+
+        // 真正的多行 PEM 原样通过（不重复处理）。
+        let multiline = "-----BEGIN PRIVATE KEY-----\nMIIEv\n-----END PRIVATE KEY-----";
+        assert_eq!(decode_pem_escapes(multiline), multiline);
+
+        // 与 PEM 无关的反斜杠不受影响。
+        assert_eq!(decode_pem_escapes("path\\to\\x"), "path\\to\\x");
+    }
 }

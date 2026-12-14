@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow};
 use log::{info, warn};
 use std::{sync::Arc, time::Duration};
 
-use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
+use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, TransactionTrait};
 
 #[derive(Debug, Clone)]
 pub struct DatabaseConnectionMap {
@@ -84,6 +84,21 @@ pub fn encode_url_component(input: &str) -> String {
     out
 }
 
+/// `DB_HOST` 的缺省值。
+///
+/// 用 `127.0.0.1` 而不是 `localhost`：Windows 上 `localhost` 先解析成 `::1`，
+/// 而 Docker Desktop 发布的端口常常只监听 IPv4，连 `[::1]:5432` 不是被拒绝
+/// 而是一直挂起；sqlx 的 `connect_timeout` 是整次建连的总预算，等不到回退到
+/// IPv4 就超时失败。
+fn default_db_host() -> String {
+    std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into())
+}
+
+/// `REDIS_HOST` 的缺省值，理由同 [`default_db_host`]。
+fn default_redis_host() -> String {
+    std::env::var("REDIS_HOST").unwrap_or_else(|_| "127.0.0.1".into())
+}
+
 /// 面向 CLI 工具（init_db / _migration CLI）的单用途 Postgres 连接。
 ///
 /// 与 [`connect_db_map`] 的差异：不做连接池调优、不碰 Redis/MinIO——初始化
@@ -102,7 +117,7 @@ pub async fn connect_standalone_pg() -> Result<DatabaseConnection> {
         "postgres://{}:{}@{}:{}/{}",
         encode_url_component(&std::env::var("DB_USERNAME").unwrap_or("genshin_map".into())),
         encode_url_component(&std::env::var("DB_PASSWORD").unwrap_or_default()),
-        std::env::var("DB_HOST").unwrap_or_else(|_| "localhost".into()),
+        default_db_host(),
         db_port,
         encode_url_component(
             &std::env::var("DB_DATABASE").unwrap_or_else(|_| "genshin_map".into())
@@ -117,9 +132,20 @@ pub async fn connect_standalone_pg() -> Result<DatabaseConnection> {
         .with_context(|| format!("connect to {url}"))?;
 
     let schema = default_schema();
-    db.execute_unprepared(&format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#))
+    // `CREATE SCHEMA IF NOT EXISTS` is still racy: two sessions can both miss
+    // the catalog lookup and one then trips `pg_namespace_nspname_index`.
+    // Take a transaction-scoped advisory lock keyed on the schema name so
+    // concurrent test binaries (and concurrent tests in one binary) serialise.
+    let txn = db.begin().await.context("begin schema txn")?;
+    txn.execute_unprepared(&format!(
+        "SELECT pg_advisory_xact_lock(hashtext('gcs:create_schema:{schema}'))"
+    ))
+    .await
+    .context("advisory lock for schema creation")?;
+    txn.execute_unprepared(&format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#))
         .await
         .context("create schema")?;
+    txn.commit().await.context("commit schema txn")?;
     Ok(db)
 }
 
@@ -144,7 +170,7 @@ pub async fn connect_db_map() -> Result<DatabaseConnectionMap> {
             "postgres://{}:{}@{}:{}/{}",
             encode_url_component(&std::env::var("DB_USERNAME").unwrap_or("genshin_map".into())),
             encode_url_component(&std::env::var("DB_PASSWORD").unwrap_or("".into())),
-            std::env::var("DB_HOST").unwrap_or("localhost".into()),
+            default_db_host(),
             db_port,
             encode_url_component(&std::env::var("DB_DATABASE").unwrap_or("genshin_map".into())),
         ));
@@ -174,7 +200,7 @@ pub async fn connect_db_map() -> Result<DatabaseConnectionMap> {
         std::env::var("REDIS_PASSWORD")
             .map(|p| format!(":{}", encode_url_component(&p)))
             .unwrap_or_default(),
-        std::env::var("REDIS_HOST").unwrap_or("localhost".into()),
+        default_redis_host(),
         std::env::var("REDIS_PORT")
             .ok()
             .and_then(|v| v.parse::<u16>().ok())
@@ -264,17 +290,26 @@ async fn build_minio_conn() -> Option<minio::s3::MinioClient> {
             },
         };
         if !exists {
-            match client.create_bucket(bucket) {
-                Ok(builder) => {
-                    if let Err(e) = builder.build().send().await {
-                        warn!("MinIO create_bucket '{bucket}' failed: {e}");
-                        return None;
-                    }
-                },
-                Err(e) => {
-                    warn!("MinIO create_bucket builder failed for '{bucket}': {e}");
+            // The bucket can appear between the existence check and this call
+            // (two replicas starting together, or the parallel cases of
+            // res_db): once it exists it is provisioned, and the anonymous
+            // read policy below is an idempotent PUT.
+            let created = match client.create_bucket(bucket) {
+                Ok(builder) => builder.build().send().await.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = created {
+                let exists_now = match client.bucket_exists(bucket) {
+                    Ok(builder) => {
+                        matches!(builder.build().send().await, Ok(resp) if resp.exists())
+                    },
+                    Err(_) => false,
+                };
+                if !exists_now {
+                    warn!("MinIO create_bucket '{bucket}' failed: {e}");
                     return None;
-                },
+                }
+                warn!("MinIO bucket '{bucket}' appeared while being created: {e}");
             }
             let config = serde_json::json!({
                 "Version": "2012-10-17",

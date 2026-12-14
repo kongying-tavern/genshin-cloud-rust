@@ -12,18 +12,13 @@ use std::collections::BTreeMap;
 
 use _database::{
     DatabaseConnectionMap,
-    models::{
-        item::item as item_model,
-        marker::{
-            marker as marker_model, marker_item_link as mil_model, marker_linkage as linkage_model,
-        },
-    },
+    models::marker::{marker as marker_model, marker_linkage as linkage_model},
 };
 use _utils::{
     db_operations::SafeEntityTrait, errors::DomainError, jwt::AuthInfo,
     models::wrapper::CommonResponse,
 };
-use sea_orm::{ColumnTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, prelude::*};
+use sea_orm::{ColumnTrait, QueryFilter, QueryOrder, QuerySelect, prelude::*};
 
 use super::binary_doc::{
     BinaryMd5Vo, CachedPage, ResultEntry, get_or_compute, get_result_cached, serialize_compress_md5,
@@ -105,16 +100,30 @@ async fn marker_result(db: &DatabaseConnectionMap) -> Result<Vec<ResultEntry>> {
             .column(marker_model::Column::HiddenFlag)
             .column(marker_model::Column::Extra)
             .filter(marker_model::Column::DelFlag.eq(false))
+            .order_by_asc(marker_model::Column::Id)
             .all(db)
             .await?;
         let ids: Vec<i64> = markers.iter().map(|m| m.id).collect();
-        let item_map = super::marker::marker_item_map(db, &ids).await?;
+        let mut item_map = super::marker::marker_item_map(db, &ids).await?;
+        // Java `MarkerDaoImpl.getMarkerVoGroups:327`: 每个点位的 itemList 显式按 itemId 升序
+        for links in item_map.values_mut() {
+            links.sort_by_key(|l| l.item_id);
+        }
         let linkage_map = super::marker::marker_linkage_map(db, &ids).await?;
+        let area_flags = super::item_doc::area_flag_maps(db).await?;
+        let item_area = item_area_map(db).await?;
 
-        // Group by hidden_flag (BTreeMap → sorted ascending)
+        // 分组键 = 逐 itemList 累积覆盖后的生效 flag（Java
+        // `getMarkerVoGroups` 内层循环），不是 `marker.hidden_flag` 本身。
         let mut groups: BTreeMap<i32, Vec<&marker_model::Model>> = BTreeMap::new();
         for m in &markers {
-            groups.entry(m.hidden_flag as i32).or_default().push(m);
+            let links = item_map.get(&m.id).map(Vec::as_slice).unwrap_or_default();
+            // Java `MarkerDaoImpl.getMarkerVoGroups:333`: 排除没有任何有效物品关联的点位
+            if links.is_empty() {
+                continue;
+            }
+            let flag = effective_marker_flag(m.hidden_flag as i32, links, &item_area, &area_flags);
+            groups.entry(flag).or_default().push(m);
         }
 
         let mut entries = Vec::new();
@@ -294,29 +303,73 @@ pub async fn do_list_diff_snapshot(
     Ok(entries.pop().map(|e| e.bytes).unwrap_or_default())
 }
 
-/// 可见点位集合查询（`marker ⋈ marker_item_link ⋈ item`），供
-/// `diff_snapshot_bytes` 与其 SQL 形状单测共用。
+/// 点位分组用的生效 flag：按 `itemList` 顺序逐个 item 累积覆盖
+/// （Java `getMarkerVoGroups` 内层循环的等价实现）。
+///
+/// 每轮对单个 itemLink：
+/// 1. 若该 item 自身 flag 可覆盖当前 flag，则取 item flag；
+/// 2. 再用该 item 所属地区（先最终地区、再父地区）尝试覆盖一次。
+///
+/// 顺序敏感——这正是 `marker_item_map` 必须按 `item_id` 排序的原因：Java
+/// 对 itemList 先 `sorted(comparingLong(itemId))` 再累积，顺序不同会得到
+/// 不同的最终 flag。
+///
+/// `item_flags`: item_id → (item.hidden_flag, item.area_id)
+fn effective_marker_flag(
+    marker_flag: i32,
+    links: &[_utils::models::marker::MarkerItemLinkVo],
+    item_flags: &std::collections::HashMap<i64, (i32, i64)>,
+    area_flags: &super::item_doc::AreaFlagMaps,
+) -> i32 {
+    let mut flag = marker_flag;
+    for link in links {
+        let Some((item_flag, area_id)) = item_flags.get(&link.item_id).copied() else {
+            continue;
+        };
+        // 覆盖物品标记
+        if _utils::types::hidden_flag_can_override(item_flag, flag) {
+            flag = item_flag;
+        }
+        // 覆盖地区标记（二级 + 一级），复用同一份两级规则
+        flag = area_flags.effective_flag(flag, area_id);
+    }
+    flag
+}
+
+/// `item_id → (item.hidden_flag, item.area_id)`：marker 分组的覆盖规则需要
+/// 每个关联物品自身的 flag 与所属地区（Java `generateMarkerItemInfo:196-198`
+/// 只取未删除物品 `eq(Item::getDelFlag, false)`）。
+async fn item_area_map(
+    db: &sea_orm::DatabaseConnection,
+) -> Result<std::collections::HashMap<i64, (i32, i64)>> {
+    use _database::models::item::item as item_model;
+    Ok(item_model::Entity::find_safety()
+        .select_only()
+        .column(item_model::Column::Id)
+        .column(item_model::Column::HiddenFlag)
+        .column(item_model::Column::AreaId)
+        .into_tuple::<(i64, i32, i64)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|(id, flag, area_id)| (id, (flag, area_id)))
+        .collect())
+}
+
+/// 可见点位集合查询，供 `diff_snapshot_bytes` 与其 SQL 形状单测共用。
+///
+/// 可见性口径与 `marker::valid_marker_ids_query` 完全一致（Java 的
+/// `selectListWithLargeInFilterByHiddenFlag` / `selectPageFilterByHiddenFlag`
+/// 共用同一个 `valid_id_list` CTE）：点位须未删、`hidden_flag` 可见，且至少
+/// 存在一条指向「未删 + 可见 item」的关联，该 item 所属 area 也须未删 + 可见。
+/// 曾经这里的 `marker ⋈ marker_item_link ⋈ item` 三表 join 漏了 area，导致
+/// area 已删除的点位仍被导出（与 JSON 端点两套口径）。
 fn visible_markers_query(allowed: &[i32]) -> sea_orm::Select<marker_model::Entity> {
-    marker_model::Entity::find()
-        .join_rev(
-            JoinType::InnerJoin,
-            mil_model::Entity::belongs_to(marker_model::Entity)
-                .from(mil_model::Column::MarkerId)
-                .to(marker_model::Column::Id)
-                .into(),
-        )
-        .join(
-            JoinType::InnerJoin,
-            mil_model::Entity::belongs_to(item_model::Entity)
-                .from(mil_model::Column::ItemId)
-                .to(item_model::Column::Id)
-                .into(),
-        )
-        .filter(marker_model::Column::DelFlag.eq(false))
+    let allowed_vals: Vec<sea_orm::Value> = allowed.iter().copied().map(Into::into).collect();
+    let valid_ids = super::marker::valid_marker_ids_query(&allowed_vals, None);
+    marker_model::Entity::find_safety()
+        .filter(marker_model::Column::Id.in_subquery(valid_ids))
         .filter(marker_model::Column::HiddenFlag.is_in(allowed.to_vec()))
-        .filter(mil_model::Column::DelFlag.eq(false))
-        .filter(item_model::Column::DelFlag.eq(false))
-        .filter(item_model::Column::HiddenFlag.is_in(allowed.to_vec()))
         .select_only()
         .column(marker_model::Column::Version)
         .column(marker_model::Column::Id)
@@ -345,11 +398,13 @@ pub async fn diff_snapshot_bytes(
 
     // 连线组表远小于点位表：三列全量顺序扫描一次，比按点位 id 分块
     // OR-IN（又一轮 ⌈N/1000⌉ 次往返）便宜，再在内存里过滤可见集。
+    // 按主键升序：「命中多组时取第一条」才是确定的结果。
     let linkage_pairs: Vec<(i64, i64, String)> = linkage_model::Entity::find_safety()
         .select_only()
         .column(linkage_model::Column::FromId)
         .column(linkage_model::Column::ToId)
         .column(linkage_model::Column::GroupId)
+        .order_by_asc(linkage_model::Column::Id)
         .into_tuple::<(i64, i64, String)>()
         .all(db)
         .await?;
@@ -640,35 +695,21 @@ pub fn encode_marker_vo_list(
     out
 }
 
-/// 与 `visible_markers_query` 同形状的全列查询：join 语义、软删与可见性
+/// 与 `visible_markers_query` 同一可见性口径（复用
+/// `marker::valid_marker_ids_query`，含 area 未删 + 可见过滤）：软删与可见性
 /// 过滤、DISTINCT 去重、按 id 稳定排序完全一致，只是带出 marker 全部列
 /// （list_markers 需要全字段，diff snapshot 只要 version/id）。
 fn visible_markers_full_query(allowed: &[i32]) -> sea_orm::Select<marker_model::Entity> {
-    marker_model::Entity::find()
-        .join_rev(
-            JoinType::InnerJoin,
-            mil_model::Entity::belongs_to(marker_model::Entity)
-                .from(mil_model::Column::MarkerId)
-                .to(marker_model::Column::Id)
-                .into(),
-        )
-        .join(
-            JoinType::InnerJoin,
-            mil_model::Entity::belongs_to(item_model::Entity)
-                .from(mil_model::Column::ItemId)
-                .to(item_model::Column::Id)
-                .into(),
-        )
-        .filter(marker_model::Column::DelFlag.eq(false))
+    let allowed_vals: Vec<sea_orm::Value> = allowed.iter().copied().map(Into::into).collect();
+    let valid_ids = super::marker::valid_marker_ids_query(&allowed_vals, None);
+    marker_model::Entity::find_safety()
+        .filter(marker_model::Column::Id.in_subquery(valid_ids))
         .filter(marker_model::Column::HiddenFlag.is_in(allowed.to_vec()))
-        .filter(mil_model::Column::DelFlag.eq(false))
-        .filter(item_model::Column::DelFlag.eq(false))
-        .filter(item_model::Column::HiddenFlag.is_in(allowed.to_vec()))
-        // 全列去重只能用 DISTINCT ON (id)：marker.extra 是 json 列，PG 的
-        // 普通 DISTINCT 需要整行等值算子，对 json 直接报错
-        // （"could not identify an equality operator for type json"）。
-        // 一点位多链的重复行按 id 去重，排序仍按 id 稳定。
-        .distinct_on([marker_model::Column::Id])
+        // 可见性收敛到 `id IN (subquery)` 后，本查询不再 join marker 之外的
+        // 表，也就不会出现「一点位多链」的重复行，原有的 `DISTINCT ON (id)`
+        // 已无必要（旧实现是三表 join，普通 DISTINCT 会因为 `marker.extra`
+        // 是 json 列而报 "could not identify an equality operator for type
+        // json"，只能用 DISTINCT ON）。
         .order_by_asc(marker_model::Column::Id)
 }
 /// GZIP 压缩（Java `CompressUtils.compress`；前端 `Zip.decompress` 解包）。
@@ -788,26 +829,79 @@ mod tests {
     }
 
     #[test]
-    fn diff_snapshot_join_sql_shape_is_stable() {
+    fn diff_snapshot_visibility_sql_shape_is_stable() {
         use sea_orm::QueryTrait;
         let stmt = visible_markers_query(&[0, 3]).build(sea_orm::DbBackend::Postgres);
         let sql = &stmt.sql;
-        // 两跳 JOIN 的 ON 条件 + DISTINCT 去重 + 排序稳定，是本查询的
-        // 承重结构；三张表的 del_flag 过滤缺一不可（软删语义）。
-        assert!(sql.contains(r#"SELECT DISTINCT "marker"."version", "marker"."id" FROM "marker""#));
-        assert!(sql.contains(
-            r#"INNER JOIN "marker_item_link" ON "marker_item_link"."marker_id" = "marker"."id""#
-        ));
-        assert!(sql.contains(r#"INNER JOIN "item" ON "marker_item_link"."item_id" = "item"."id""#));
+        // 可见性必须与 `marker::valid_marker_ids_query`（Java `valid_id_list`
+        // CTE）完全同口径：marker ⋈ marker_item_link ⋈ item ⋈ area 四表参与，
+        // 四张表的 del_flag 都要过滤，item 与 area 的 hidden_flag 都要收窄。
+        // 这里曾经只 join 三张表、漏掉 area，导致 area 已删除的点位被导出。
+        assert!(sql.contains(r#"SELECT DISTINCT "marker"."version", "marker"."id""#));
+        assert!(
+            sql.contains(r#""marker_item_link"."marker_id""#),
+            "关联表必须参与过滤: {sql}"
+        );
+        assert!(
+            sql.contains(r#"INNER JOIN "item""#),
+            "item 必须参与过滤: {sql}"
+        );
+        assert!(
+            sql.contains(r#"INNER JOIN "area""#),
+            "area 必须参与过滤（否则 area 已删的点位泄漏）: {sql}"
+        );
+        // marker / marker_item_link / item / area 四张表全部过滤软删。
+        // `marker_item_link` 的谓词在 Java XML 里字面缺席，但 `BaseEntity.delFlag`
+        // 带 `@TableLogic`，MyBatis-Plus 会给所有 mapper 查询自动追加
+        // `del_flag = false`；漏掉它会多导出「只有已删关联」的点位
+        // （实测 102,122 vs Java 的 101,920）。
         assert_eq!(
             sql.matches(r#"."del_flag" = "#).count(),
-            3,
-            "marker / marker_item_link / item 三表都要过滤软删"
+            4,
+            "marker / marker_item_link / item / area 四表都要过滤软删: {sql}"
         );
-        assert!(sql.contains(r#"ORDER BY "marker"."id" ASC"#));
-        // [0, 3] 两个 flag × 两张表 + 三个 del_flag 布尔 = 7 个绑定参数。
-        let params = stmt.values.map(|v| v.0.len()).unwrap_or(0);
-        assert_eq!(params, 7);
+        assert!(
+            sql.contains(r#"ORDER BY "marker"."id" ASC"#),
+            "快照字节需跨副本稳定: {sql}"
+        );
+    }
+
+    #[test]
+    fn diff_snapshot_and_list_markers_share_visibility() {
+        use sea_orm::QueryTrait;
+        // 两条档案路径必须产出同一份可见点位集。二者都把可见性委托给
+        // `marker::valid_marker_ids_query`，因此子查询里的 item/area join 与
+        // 两处 hidden_flag 收窄必须两边都在。
+        let a = visible_markers_query(&[0, 3])
+            .build(sea_orm::DbBackend::Postgres)
+            .sql;
+        let b = visible_markers_full_query(&[0, 3])
+            .build(sea_orm::DbBackend::Postgres)
+            .sql;
+        for needle in [
+            r#"FROM "marker_item_link""#,
+            r#"INNER JOIN "item""#,
+            r#"INNER JOIN "area""#,
+            r#""item"."hidden_flag" IN"#,
+            r#""area"."hidden_flag" IN"#,
+        ] {
+            assert!(a.contains(needle), "snapshot 缺 {needle}: {a}");
+            assert!(b.contains(needle), "list_markers 缺 {needle}: {b}");
+        }
+        for (name, sql) in [("snapshot", &a), ("list_markers", &b)] {
+            assert_eq!(
+                sql.matches(r#"INNER JOIN "area""#).count(),
+                1,
+                "{name}: area 只应 join 一次: {sql}"
+            );
+            // 可见 flag 必须收窄两次（item 与 area 各一次），加上 marker 自身
+            // 一次，共三次 hidden_flag IN。
+            assert_eq!(
+                sql.matches(r#""hidden_flag" IN"#).count(),
+                3,
+                "{name}: marker / item / area 三处 hidden_flag 都要收窄: {sql}"
+            );
+        }
     }
 
     #[test]
@@ -867,7 +961,6 @@ mod tests {
             update_time: None,
             creator_id: Some(7),
             updater_id: None,
-            del_flag: false,
             marker_stamp: None,
             marker_title: title.map(str::to_string),
             position: "123.4,56.7".into(),
@@ -882,7 +975,6 @@ mod tests {
             item_list: vec![_utils::models::marker::MarkerItemLinkVo {
                 item_id: 42,
                 count: 2,
-                icon_tag: None,
                 icon_id: 9,
             }],
             linkage_id: Some("g1".into()),
@@ -961,7 +1053,6 @@ mod tests {
         let link = _utils::models::marker::MarkerItemLinkVo {
             item_id: 42,
             count: 2,
-            icon_tag: None,
             icon_id: 9,
         };
         // {item_id:42, icon_id:9, count:2}：08 2a | 10 09 | 50 02。
@@ -1048,5 +1139,49 @@ mod tests {
         let snaps = assemble_snapshots(vec![(1, 5)], &[(9, 8, "g".to_string())]);
         assert_eq!(snaps.len(), 1);
         assert_eq!(snaps[0].linkage_id, None);
+    }
+    /// 点位分组的覆盖规则：itemList 逐项累积，顺序敏感。
+    /// 等价于 Java `getMarkerVoGroups` 内层循环。
+    #[test]
+    fn effective_marker_flag_follows_java_accumulation() {
+        use _utils::models::marker::MarkerItemLinkVo;
+
+        let link = |item_id: i64| MarkerItemLinkVo {
+            item_id,
+            count: 1,
+            icon_id: 0,
+        };
+        // item 7 → flag 1、area 100（最终地区 flag=1）
+        // item 8 → flag 0、area 200（最终地区 flag=0）
+        let mut item_flags = std::collections::HashMap::new();
+        item_flags.insert(7i64, (1i32, 100i64));
+        item_flags.insert(8i64, (0i32, 200i64));
+        // (id, parent_id, flag, is_final)
+        let area_flags = super::super::item_doc::AreaFlagMaps::for_test(
+            [(100i64, 1i32), (200i64, 0i32)].into_iter().collect(),
+            std::collections::HashMap::new(),
+            [(100i64, -1i64), (200i64, -1i64)].into_iter().collect(),
+        );
+
+        // 无关联 → 保持自身 flag
+        assert_eq!(
+            super::effective_marker_flag(2, &[], &item_flags, &area_flags),
+            2
+        );
+        // item 7 flag=1 可覆盖 2 → 1；area 100 flag=1 覆盖不了 1（掩码含 1，仍为 1）
+        assert_eq!(
+            super::effective_marker_flag(2, &[link(7)], &item_flags, &area_flags),
+            1
+        );
+        // item 8 flag=0 覆盖不了 2 → 2；area 200 flag=0 也覆盖不了 2 → 2
+        assert_eq!(
+            super::effective_marker_flag(2, &[link(8)], &item_flags, &area_flags),
+            2
+        );
+        // 未登记的 item 被跳过
+        assert_eq!(
+            super::effective_marker_flag(3, &[link(999)], &item_flags, &area_flags),
+            3
+        );
     }
 }

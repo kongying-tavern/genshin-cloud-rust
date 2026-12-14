@@ -7,25 +7,36 @@ use axum::{
     response::IntoResponse,
 };
 
-use crate::middlewares::{ExtractAdmin, ExtractAuthInfo, ExtractIP, ExtractManager};
+use crate::middlewares::{ExtractAdmin, ExtractIP, ExtractManager, ExtractMapUser};
 use _functions::functions::system::user::*;
-use _utils::{models::Pagination, types::AccessPolicyItemEnum, types::SystemUserRole};
+use _utils::{
+    models::{Pagination, marker::jackson},
+    types::{AccessPolicyItemEnum, SystemUserRole},
+};
 
+/// 管理员注册请求体。Java `SysUserRegisterVo` 只有 `username` / `password`
+/// （SysUserRegisterVo.java:13-25），其余键被 Jackson 当未知属性丢弃；这里照样
+/// 接受（保持请求体可解析）但**在业务层全部忽略**——注册通道不得预置风控策略 /
+/// 头像 / 备注，`roleId` 也只落到 MAP_USER。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserRegisterParams {
-    /// 权限策略
+    /// 权限策略（忽略：Java 的注册 VO 没有该字段）
     pub access_policy: Option<Vec<AccessPolicyItemEnum>>,
-    /// 头像链接
+    /// 头像链接（忽略）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub logo: Option<String>,
-    /// 备注
+    /// 备注（忽略，落 NULL）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub remark: Option<String>,
-    /// 角色列表
+    /// 角色列表（忽略，恒 MAP_USER）
     pub role_id: Option<SystemUserRole>,
-    /// 用户名
-    pub username: String,
-    /// 初始密码
-    pub password: String,
+    /// 用户名（缺省 / null 交由业务层按 Java 文案拒绝）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub username: Option<String>,
+    /// 初始密码（缺省 / null 交由业务层按 Java 文案拒绝）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,15 +45,20 @@ pub struct UserRegisterQQParams {
     /// 权限策略
     pub access_policy: Option<Vec<AccessPolicyItemEnum>>,
     /// 头像链接
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub logo: Option<String>,
     /// 备注
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub remark: Option<String>,
-    /// 用户名（QQ 号）
-    pub username: String,
-    /// 初始密码
-    pub password: String,
+    /// 用户名（QQ 号；缺省 / null 交由业务层按 Java 文案拒绝）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub username: Option<String>,
+    /// 初始密码（缺省 / null 交由业务层按 Java 文案拒绝）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub password: Option<String>,
     /// QQ 号（与 Java 契约一致：注册时 username 即 QQ 号，缺省时与
     /// username 相同；不做腾讯 OAuth 的 openid 语义）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
     pub qq: Option<String>,
 }
 
@@ -78,8 +94,9 @@ pub struct UserUpdatePasswordParams {
     pub user_id: i64,
     /// 头像链接
     pub logo: Option<String>,
-    /// 旧密码
-    pub old_password: String,
+    /// 旧密码（缺省 / null 与空串一样按 Java 文案拒绝——Jackson 把缺字段解码成
+    /// null，`checkPasswordParamEmpty` 的 `StrUtil.isEmpty` 对 null / "" 同判）
+    pub old_password: Option<String>,
     /// 新密码
     pub new_password: Option<String>,
     /// 新密码（前端兼容字段，与 new_password 二选一）
@@ -93,8 +110,8 @@ pub struct UserUpdatePasswordParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserUpdatePasswordByAdminParams {
-    /// 新密码
-    pub password: String,
+    /// 新密码（缺省 / null 交由业务层按 Java 文案拒绝，与空串同文案）
+    pub password: Option<String>,
     /// 用户 ID
     pub user_id: i64,
 }
@@ -108,8 +125,13 @@ pub struct UserListParams {
     pub nickname: Option<String>,
     /// 角色 ID
     pub role_ids: Option<Vec<SystemUserRole>>,
-    /// 排序优先级
-    pub sort: Option<Vec<_utils::types::UserSort>>,
+    /// 排序优先级（Java `List<String> sort`：数字 / 布尔标量强转为文本，
+    /// 未知键由业务层忽略而非 400）
+    #[serde(
+        default,
+        deserialize_with = "_utils::models::wrapper::optional_string_list"
+    )]
+    pub sort: Option<Vec<String>>,
     /// 用户名
     pub username: Option<String>,
 }
@@ -177,24 +199,31 @@ pub async fn register_qq(
 
 /// 获取用户信息
 /// GET /user/info/{userId}
+/// Java 网关把 /system/user/info/** 划给 MAP_USER 及以上（bootstrap.yml），
+/// VISITOR / 匿名令牌空体 403（`ExtractMapUser`）；业务层的越权拒绝在
+/// `do_get_info` 内按 Java 文案返回（HTTP 200 + errorStatus 500）。
 #[tracing::instrument(skip(db, auth))]
 pub async fn get_info(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
     Path(user_id): Path<i64>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
-    Ok(Json(_utils::models::wrapper::CommonResponse::new(
-        do_get_info(db.as_ref(), auth, user_id).await,
-    ))
-    .into_response())
+    // 业务错误（越权 / 用户不存在）走 internal_error：HTTP 200 +
+    // errorStatus:500 + Java 文案（此前漏挂映射，errorStatus 落回 200）。
+    let vo = do_get_info(db.as_ref(), auth, user_id)
+        .await
+        .map_err(crate::routes::internal_error)?;
+    Ok(Json(_utils::models::wrapper::CommonResponse::new(Ok(vo))).into_response())
 }
 
 /// 更新用户信息
 /// POST /user/update
+/// Java 网关把本路径划给 MAP_USER 及以上（bootstrap.yml），VISITOR / 匿名
+/// 令牌空体 403（`ExtractMapUser`）；非本人且非 Admin 的越权拒绝在函数层。
 #[tracing::instrument(skip(db, auth))]
 pub async fn update(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
     Json(payload): Json<UserUpdateParams>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
     let uid = payload
@@ -222,16 +251,18 @@ pub async fn update(
 
 /// 更新用户密码
 /// POST /user/update_password
+/// Java 网关把本路径划给 MAP_USER 及以上（bootstrap.yml），VISITOR / 匿名
+/// 令牌空体 403（`ExtractMapUser`）。
 #[tracing::instrument(skip(db, auth, payload))]
 pub async fn update_password(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
     Json(payload): Json<UserUpdatePasswordParams>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
+    // 缺 / 空的密码与旧密码都落在业务错误「密码不允许为空」
+    //（Java checkPasswordParamEmpty：缺字段 → Jackson null → isEmpty），
+    // 不在反序列化层以英文 400 拒绝。
     let new_pw = payload.new_password.or(payload.password);
-    let Some(new_pw) = new_pw else {
-        return Err(crate::routes::route_error("new password is required"));
-    };
     Ok(Json(
         do_update_password(
             db.as_ref(),

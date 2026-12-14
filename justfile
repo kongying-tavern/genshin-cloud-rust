@@ -22,30 +22,22 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", "[C
 set unstable
 set lists
 
-# Repo definitions override the shared template's (imported above).
-set allow-duplicate-recipes
-set allow-duplicate-variables
+# `allow-duplicate-recipes` / `allow-duplicate-variables` come from the shared
+# template below; declaring them here as well makes just refuse to parse the
+# file ("setting … is redefined") once `.just/` is staged.
 
-# Fallback definitions so this justfile parses on a fresh clone where the
-# staged .just/ recipes are absent (the import below is optional). The staged
-# template overrides these; both spellings resolve identically.
-python_cmd := if os_family() == "windows" {
-    if which("python") != "" { "python" } else { "python3" }
-} else {
-    if which("python3") != "" { "python3" } else { "python" }
-}
-_devtools := if which("celestia-devtools") != "" { "celestia-devtools" } else { python_cmd + " -m celestia_devtools" }
+# `python_cmd` / `_devtools` also come from the shared template: a local copy
+# is a second definition, which just rejects outright ("variable … has
+# multiple definitions"). The recipes below therefore spell the interpreter out
+# per call site instead of depending on a shared variable, so they keep working
+# on a fresh clone where `.just/` has not been staged yet.
 
 # Shared celestia-devtools recipes — NOT in git. Stage with: just fetch.
 # `import?` silently skips when absent, so this justfile parses pre-fetch.
 import? "./.just/celestia-devtools.just"
 
-# Stage shared celestia-devtools recipes into .just/ (gitignored).
-# Source order: explicit URL arg → local pip bundle (offline) → GitHub raw.
-# curl honors HTTP_PROXY/HTTPS_PROXY/ALL_PROXY env vars automatically.
-fetch URL='':
-    {{ if os_family() == "windows" { "python" } else { "python3" } }} -c "import os; os.makedirs('.just', exist_ok=True)"
-    {{ if URL != "" { "curl -fsSL " + URL + " -o .just/celestia-devtools.just" } else if which("celestia-devtools") != "" { "celestia-devtools fetch-just" } else { "curl -fsSL https://raw.githubusercontent.com/celestia-island/celestia-devtools/dev/src/celestia_devtools/common.just -o .just/celestia-devtools.just" } }}
+# `fetch` comes from the shared template above: a local copy would shadow it and
+# its fallback URL drifts (the `justfile drift` hygiene gate fails on one).
 
 default:
     @just --list
@@ -54,17 +46,19 @@ default:
 
 # Initialize the development environment (devtools + cargo fetch + hooks).
 # `just ensure` installs celestia-devtools when missing (pip), so a fresh
-# clone needs nothing beyond python + cargo.
+# clone needs nothing beyond python + cargo — and the command below is
+# available once `ensure` has run, which is why no `python -m` fallback (or
+# shared `_devtools` variable) is needed here.
 init:
     just ensure
-    {{ _devtools }} init
+    celestia-devtools init
     cargo fetch
-    {{ _devtools }} hook install --force
+    celestia-devtools hook install --force
 
 # Install the celestia-devtools commit-msg hook (gitmoji convention).
 hooks:
     just ensure
-    {{ _devtools }} hook install --force
+    celestia-devtools hook install --force
 
 # ── build ────────────────────────────────────────────────────────────────────
 
@@ -108,7 +102,7 @@ test:
 # Prerequisites: a running backend + seeded regress_* accounts; the suite
 # self-skips unless REGRESSION_PASSWORD is exported. See tests/python/README.md.
 test-e2e:
-    {{ python_cmd }} tests/python/run_all.py
+    {{ if os_family() == "windows" { "python" } else { "python3" } }} tests/python/run_all.py
 
 # ── bench ────────────────────────────────────────────────────────────────────
 
@@ -129,11 +123,14 @@ ci: fmt-check clippy check test
 
 # ── dev ──────────────────────────────────────────────────────────────────────
 
-# Start the Rust backend only (reads .env for DB/host config).
-run *ARGS:
-    cargo run --bin _router -- {{ARGS}}
+# Scoped to `run` rather than global `set dotenv-load` so `just test` / `just ci`
+# stay isolated from local `.env` overrides.
 
-# Dev mode: start Rust backend + Vue3 frontend together.
+# Start the Rust backend only (loads root .env when present; shell env takes precedence).
+run *ARGS:
+    {{ if os_family() == "windows" { "python" } else { "python3" } }} -c "import os, pathlib, subprocess, sys; p = pathlib.Path('.env'); env = dict(os.environ); q = (chr(34), chr(39)); [env.setdefault(k, v[1:-1] if len(v) >= 2 and v[0] == v[-1] and v[0] in q else v) for raw in (p.read_text(encoding='utf-8').splitlines() if p.is_file() else []) if raw.strip() and not raw.lstrip().startswith('#') and '=' in raw for k, v in [(raw.split('=', 1)[0].strip().removeprefix('export ').strip(), raw.split('=', 1)[1].strip())] if k]; raise SystemExit(subprocess.call(['cargo', 'run', '--bin', '_router', '--', *sys.argv[1:]], env=env))" {{ARGS}}
+
+# Dev mode: start Rust backend + Vue3 frontend together (loads root .env via scripts/e2e).
 #   just dev              # start both, block in foreground (Ctrl-C to stop)
 #   just dev daemon       # start both, return immediately (use `just dev stop`)
 #   just dev mock         # start → Shirabe browser e2e tests → stop
@@ -141,4 +138,4 @@ run *ARGS:
 #   just dev status       # check status
 #   just dev restart      # stop + start
 dev *ARGS='':
-    {{ python_cmd }} scripts/e2e/dev.py {{ARGS}}
+    {{ if os_family() == "windows" { "python" } else { "python3" } }} scripts/e2e/dev.py {{ARGS}}

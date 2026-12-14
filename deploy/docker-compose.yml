@@ -17,9 +17,9 @@ services:
     environment:
       # 容器内监听 80（main.rs 默认 PORT=80）；宿主机端口由 .env 的 HOST_PORT 控制
       PORT: "80"
-      # Redis 走 compose 内网（服务名 gcs-redis）
-      REDIS_HOST: gcs-redis
-      REDIS_PORT: "6379"
+      # 默认走 compose 内网（服务名 gcs-redis）；在 .env 中设置 REDIS_HOST / REDIS_PORT 可覆盖为外部 Redis
+      REDIS_HOST: "${REDIS_HOST:-gcs-redis}"
+      REDIS_PORT: "${REDIS_PORT:-6379}"
     ports:
       - "${HOST_PORT:-8101}:80"
     depends_on:

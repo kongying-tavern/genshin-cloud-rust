@@ -54,9 +54,11 @@ dead queries.` ❌）。gitmoji 已表达改动类型，摘要中不得再用 "t
 
 合并后的主题 = PR 标题 + ` (#PRID)`。
 
-- CI 强制：`.github/workflows/commit-msg.yml` 对 PR 标题、PR 内每个提交、master
-
-新提交、merge-group 提交逐一 lint。
+- 提交与 PR 标题检查：仓库内对应的是 `.github/workflows/commit-msg-lint.yml`
+  与 `.github/workflows/pr-title-check.yml`，两者自 2026-11-06 的触发策略起
+  **仅在手动 `workflow_dispatch` 时运行**（PR 上不再自动触发）；提交与 PR
+  标题格式实际上靠本地钩子（`just hooks`）、评审与 squash 合并主题保障，
+  本地可用 `celestia-devtools commit-msg-lint check` 自查。
 
 ## 3. CHANGELOG Policy（2026-09-02 起强制）
 
@@ -169,9 +171,30 @@ bump 补丁 PR（除非用户明确要求）。
 -- -D warnings`、`cargo check --workspace --all-targets`、`cargo test --workspace`。
 `just ci` 一键跑全套。
 
-- DB 集成测试本地默认自跳过（未设 `GCS_TEST_DB` 时）；要真正跑起来用
+- 真库集成测试门控与本地并行约束（本地可用 `tests/docker/docker-compose.e2e.yml`
+  起库，或对照 CI 的 `DB integration` job）：
+  - `GCS_TEST_DB` 未设置时真库测试跳过；**设置后连不上 Postgres 直接失败**
+    （fail-closed，不再静默算通过）。
+  - `GCS_TEST_REDIS`：设置后 Redis 缺失 / 不可达 / PING 失败同样直接失败；
+    未设置时降级并打印提示。
+  - `res_db` 在 `GCS_TEST_DB` 开启时需要 MinIO（缺失直接失败），需在本地全栈
+    compose 下运行；CI 的 `DB integration` job 不提供 MinIO，不跑 `res_db`。
+  - CI 的 `DB integration` job 携带 `GCS_TEST_DB=1 GCS_TEST_REDIS=1` 并显式
+    设置 `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1`，只跑 `user_db`、
+    `api_db`、`redis_cache_db`、`write_integrity_db`、`write_validation`、
+    `oauth_client_db`、`system_contract_db` 七个二进制。
+  - **本地并行跑多个工作区时**，每个 runner 必须使用**独占的 `DB_SCHEMA`**
+    （真库测试会删并重建所配置 schema 里的表）**和独占的 Redis 实例**：后端把
+    档案结果缓存在 Redis 1 号库（库号硬编码在 `packages/database/src/lib.rs`，
+    没有环境变量可改），键形如 `binmd5:result:{epoch}:…`，不同 schema 共用
+    同一个 Redis 会互相读到对方的档案分页，造成假失败或假通过。
+  - Windows 上跑真库测试同样须连 IPv4 回环地址（`DB_HOST` / `REDIS_HOST`
+    缺省已是 `127.0.0.1`；若显式设置请用 `127.0.0.1` 而非 `localhost`）。
 
-`tests/docker/docker-compose.e2e.yml` 起库，或看 CI 的 DB integration job。
+- **绑定宽度规则**：与实体列比较的整数字面量必须带列宽后缀（`-1i64` /
+  `0i32`）。sqlx 按 SQL 文本缓存预编译语句且命中后不再核对参数类型，同一
+  句 SQL 在不同调用点绑定不同宽度会让同一连接上后到的调用一直失败；
+  `source_guard` 测试强制。
 
 - 若未来引入跨仓依赖，一律用 **git 引用**（`branch = "master"`），禁止本地
 
@@ -229,15 +252,18 @@ clippy）；有则修，没有（环境性失败 / 排队）且本地验证已�
 （尤其重复 push 触发的旧 run）用 `gh run cancel <id> -R langyo/genshin-cloud-rust`
 清理。
 
-- master 分支保护必需检查：`Build & Check`、`Test (ubuntu-latest)`、
+- master 分支保护必需检查（共 7 个，2026-12-09 经分支保护 API 核实）：
+  `Build & Check`、`Test (ubuntu-latest)`、`Test (windows-latest)`、
+  `Secrets Scan`（`Test` workflow 里的 job）、`cargo-deny`、`Build image`、
+  `DB integration`（不含 `Commit Message Lint / Lint commit messages`）。
+  保护规则：`strict: true`（合并前分支必须与 master 同步）、
+  `enforce_admins: true`、要求线性历史、禁止 force push。
 
-`Test (windows-latest)`、`DB integration`、`cargo-deny`、`Build image`、
-`Commit Message Lint / Lint commit messages`、`Secrets Scan`。
-
-- 非阻塞检查：Hygiene（actionlint + shellcheck）、Coverage（cargo-llvm-cov）、
-
-MSRV check、deny 定时周扫（新披露的 RUSTSEC 公告 / 许可证问题即使无代码变更
-也会被扫出）。
+- 非阻塞检查：Hygiene（`actionlint` + `shellcheck` + `justfile drift`）、
+  `Python e2e`、Coverage（`cargo-llvm-cov`）、Bench（Criterion）、
+  `MSRV check`、deny 定时周扫（新披露的 RUSTSEC 公告 / 许可证问题即使无代码
+  变更也会被扫出）；`commit-msg-lint.yml` 与 `pr-title-check.yml` 仅支持
+  手动 `workflow_dispatch`。
 
 ## 10. 明确不适用的上游章节
 

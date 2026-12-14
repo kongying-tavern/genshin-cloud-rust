@@ -112,7 +112,7 @@ use _database::{
         },
     },
 };
-use _utils::types::{HiddenFlag, IconStyleType, MarkerLinkageLinkAction};
+use _utils::types::{HiddenFlag, IconStyleType};
 use sea_orm::{ActiveValue::Set, ConnectionTrait};
 
 /// Build a CREATE TABLE statement with FOREIGN KEY constraints stripped, so
@@ -259,7 +259,7 @@ async fn seed_snapshot_tables(
                 group_id: Set(format!("550e8400-e29b-41d4-a716-44665544{i:04x}")),
                 from_id: Set(from),
                 to_id: Set(to),
-                link_action: Set(MarkerLinkageLinkAction::Trigger),
+                link_action: Set(Some("TRIGGER".to_string())),
                 link_reverse: Set(false),
                 path: Set(None),
                 extra: Set(None),

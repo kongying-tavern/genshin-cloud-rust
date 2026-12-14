@@ -19,6 +19,13 @@ pub trait SafeEntityTrait: ::sea_orm::EntityTrait {
     /// record as a side effect. Soft delete and restore therefore have their
     /// own helpers — never encode `del_flag` into the model handed to
     /// `update_safety` and expect it to take effect.
+    ///
+    /// Two more things the generated UPDATE does on every call: it stamps the
+    /// updated-at column (Java `updateFill`; `Entity::update` never runs the
+    /// `before_save` hook) and it is restricted to live rows
+    /// (`AND del_flag = false`, also MyBatis-Plus behaviour), so a row that
+    /// was soft-deleted between the caller's read and this write is left
+    /// alone and the zero-row result surfaces as the usual version conflict.
     fn update_safety(
         model: <Self as SafeEntityTrait>::ActiveModel,
     ) -> std::result::Result<
@@ -159,6 +166,12 @@ macro_rules! impl_safe_operation {
                 // .validate() then .map(.filter()) to stay in Result without ?.
                 Self::update(ActiveModel {
                     version: ::sea_orm::ActiveValue::Set(last_version + 1),
+                    // `Entity::update` 不经过 `ActiveModelBehavior::before_save`（那是
+                    // `ActiveModel::update` / `save` 才调用的钩子），更新时间在这里
+                    // 显式刷新（Java `MybatisPlusMetaObjectHandler.updateFill`）。
+                    $updated_at_column_name: ::sea_orm::ActiveValue::Set(Some(
+                        $updated_at_column_init_expr,
+                    )),
                     // 调用方多由 `m.into()` 构造全字段 ActiveModel（含 del_flag=false），
                     // 若整行写回会覆盖 del_flag，把已软删的行“复活”；置 NotSet 让
                     // del_flag 不参与 UPDATE，更新只作用于业务字段。
@@ -166,7 +179,14 @@ macro_rules! impl_safe_operation {
                     ..model
                 })
                 .validate()
-                .map(|v| v.filter(Column::Version.eq(last_version)))
+                // 只更新未软删的行：调用方多在事务开始前读取，读取之后被并发软删的
+                // 行不能再被改写（Java MyBatis-Plus 对 update 自动附带
+                // `AND del_flag = false`）。命中的行数为 0 时由调用方按乐观锁冲突
+                // 处理（`update_safety_strict` → 业务错误）。
+                .map(|v| {
+                    v.filter(Column::Version.eq(last_version))
+                        .filter($del_flag_column.eq(false))
+                })
             }
 
             async fn update_safety_strict<C>(
@@ -200,8 +220,13 @@ macro_rules! impl_safe_operation {
             fn delete_safety(
                 model: ActiveModel,
             ) -> std::result::Result<::sea_orm::ValidatedUpdateOne<ActiveModel>, ::sea_orm::DbErr> {
+                // 软删也是一次修改：与 update_safety 一致刷新 update_time，
+                // 否则审计时间线里看不到删除动作（updater_id 由调用方设置）。
                 Self::update(ActiveModel {
                     del_flag: ::sea_orm::ActiveValue::Set(true),
+                    $updated_at_column_name: ::sea_orm::ActiveValue::Set(Some(
+                        $updated_at_column_init_expr,
+                    )),
                     ..model
                 })
                 .validate()
@@ -214,6 +239,9 @@ macro_rules! impl_safe_operation {
                 // del_flag 值；无 version filter（del_flag 迁移不是业务字段编辑）。
                 Self::update(ActiveModel {
                     del_flag: ::sea_orm::ActiveValue::Set(false),
+                    $updated_at_column_name: ::sea_orm::ActiveValue::Set(Some(
+                        $updated_at_column_init_expr,
+                    )),
                     ..model
                 })
                 .validate()

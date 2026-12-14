@@ -1,10 +1,13 @@
 # Commit Message Convention
 
 This project enforces the `celestia-devtools` gitmoji convention. A
-`commit-msg` hook (installed by `just hooks`) validates every commit, and a
-standalone CI workflow (`.github/workflows/commit-msg.yml`) re-checks the
-same rules on push and on every PR. Commits that fail the check are rejected
-locally and will fail CI.
+`commit-msg` hook (installed by `just hooks`) validates every commit locally
+(or check on demand with `celestia-devtools commit-msg-lint check`). Under
+the 2026-11-06 trigger policy, the repository's `.github/workflows/commit-msg-lint.yml`
+and `.github/workflows/pr-title-check.yml` workflows run on manual
+`workflow_dispatch` only (no longer automatically on pull requests); commit
+and PR-title format is upheld by the local hook, code review, and the squash
+merge subject.
 
 ## The rules
 
@@ -88,12 +91,14 @@ CELESTIA_COMMIT_MSG_SKIP=1 git commit -m "..."
 ```
 
 Do not leave `CELESTIA_COMMIT_MSG_SKIP` exported in your shell — it would
-silently disable the hook for every subsequent commit, and CI would still
-catch the violation.
+silently disable the hook for every subsequent commit. Run
+`celestia-devtools commit-msg-lint check` locally to verify subjects before
+opening a PR.
 
 ## Master branch policy
 
 The `master` branch rejects direct merge commits: contributions land as a
 single **squashed** commit so the history stays linear and every subject
-satisfies the hook. The CI commit-message workflow lints the full commit
-range of a PR, so squash-merging a clean PR is the safe path.
+satisfies the convention. The dispatchable `.github/workflows/commit-msg-lint.yml`
+and `.github/workflows/pr-title-check.yml` workflows can also lint a PR on
+demand.
