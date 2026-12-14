@@ -1,16 +1,30 @@
 use anyhow::Result;
-use std::io::Write;
+use std::convert::Infallible;
+use std::future::Future;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::pin::pin;
+use std::time::Duration;
 
-use axum::serve;
-use tokio::net::TcpListener;
+use axum::{body::Body, extract::ConnectInfo, http::Request, response::Response};
+use hyper::body::Incoming;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto::Builder,
+    service::TowerToHyperService,
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::watch,
+};
+use tower::{Service, ServiceExt};
 
 // The route table and middlewares live in the crate's lib target so the
 // integration tests can drive the assembled Router directly (oneshot); this
 // binary only does process-level wiring around it.
 use _database::init_db_conn;
-use _router::routes::{router, socketio_layer};
+use _router::routes::{router, service, socketio_layer};
 
 /// 已知占位符 JWT_SECRET（比较时去空白、转小写）：示例/文档值被原样复制
 /// 进生产配置是最常见的密钥泄漏来源（看过文档的人都能伪造 token），
@@ -85,6 +99,20 @@ fn open_log_file() -> Option<std::fs::File> {
     }
 }
 
+/// 构造 `env_logger::Builder`：读取 `RUST_LOG` 环境变量过滤日志，未设置时默认 `info`
+/// （与 `Dockerfile` 的 `ENV RUST_LOG=info`、`packages/migration` 保持一致），
+/// 并保留 `LOG_DIR` 开启时的文件 Tee 输出。
+fn build_logger(file: Option<std::fs::File>) -> env_logger::Builder {
+    let mut builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if let Some(file) = file {
+        builder.target(env_logger::Target::Pipe(Box::new(TeeTarget {
+            file: Some(file),
+        })));
+    }
+    builder
+}
+
 /// 优雅停机信号源：Ctrl+C 或（Unix 下）SIGTERM 二者先到者。
 ///
 /// 生产容器里 tini 把 `docker stop` 的 SIGTERM 转发给本进程（见 Dockerfile
@@ -133,14 +161,7 @@ async fn main() -> Result<()> {
         .install_default()
         .expect("Failed to install rustls crypto provider");
 
-    let mut builder = env_logger::Builder::new();
-    builder.filter(None, log::LevelFilter::Info);
-    if let Some(file) = open_log_file() {
-        builder.target(env_logger::Target::Pipe(Box::new(TeeTarget {
-            file: Some(file),
-        })));
-    }
-    builder.init();
+    build_logger(open_log_file()).init();
 
     // 启动即安装 Prometheus recorder（router() 内也有幂等调用，测试路径用）。
     _router::routes::observability::init_metrics();
@@ -178,23 +199,202 @@ async fn main() -> Result<()> {
     // 的非阻塞读取（取舍说明见 routes::SharedDb 文档注释）。
     let db = init_db_conn().await?;
 
-    // Socket.IO 兼容通道：挂载在独立握手路径（默认 /socket.io），与裸
-    // WS /ws/{userId} 共存；事件经共享注册表转发给两种客户端。
-    let socketio = socketio_layer(db.clone())?;
-
-    let router = router(db)
-        .await?
-        .layer(socketio)
-        .into_make_service_with_connect_info::<SocketAddr>();
+    // Socket.IO 兼容通道：挂在 Java 的上下文路径（默认 /ws），与裸 WS
+    // /ws/{userId} 按请求分流；事件经共享注册表转发给两种客户端。
+    // 再包一层 routes::service：在整棵路由（含 /ws 上下文层）之外做两件 Java
+    // 网关行为——未配置 CORS 白名单时在一切组件之前拒绝真预检（放在最外层才
+    // 能覆盖 /ws，否则预检会先撞上 Socket.IO 的非升级 400），以及按 Java 口径
+    // 规整 Allow 响应头（非 405 一律剥离、405 规整为大写字母序；axum 在
+    // Router::layer 之外才附着 Allow，只能由服务级响应映射处理）。
+    let app = service(socketio_layer(router(db.clone()).await?, db)?);
 
     let listener = TcpListener::bind(format!("0.0.0.0:{port}"))
         .await
         .expect("Failed to bind");
     // 优雅停机：tini 转发的 SIGTERM / Ctrl+C 触发 shutdown_signal——先广播
     // 关闭 WS 会话，再等 HTTP 在途请求排空后退出（细节见 shutdown_signal）。
-    serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // 使用自定义 hyper-util accept 循环关闭 HTTP/1 `auto_date_header`，
+    // 使网关侧响应（鉴权 401/403、未路由 404、/ws 400、101 升级）不带 `Date` 头。
+    serve_without_auto_date(listener, app, shutdown_signal()).await;
 
     Ok(())
+}
+
+/// 复刻 `axum::serve(...).with_graceful_shutdown(...)` 的 accept 循环，唯一差异是
+/// 在 hyper-util 的 HTTP/1 builder 上关闭 `auto_date_header(false)`（axum 0.8 未暴露
+/// 该开关）。每个连接注入 `ConnectInfo<SocketAddr>`、保留 `serve_connection_with_upgrades`
+/// （WebSocket 101 升级必需），并在停机信号到达后停止接收新连接、通知每条活跃连接
+/// `graceful_shutdown()` 并等待全部连接任务退出。
+async fn serve_without_auto_date<S, F>(listener: TcpListener, app: S, signal: F)
+where
+    S: Service<Request<Body>, Response = Response, Error = Infallible, Future: Send + 'static>
+        + Clone
+        + Send
+        + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (signal_tx, signal_rx) = watch::channel(());
+    tokio::spawn(async move {
+        signal.await;
+        drop(signal_rx);
+    });
+
+    let (close_tx, close_rx) = watch::channel(());
+
+    loop {
+        let (io, remote_addr) = tokio::select! {
+            accepted = accept_with_backoff(&listener) => accepted,
+            _ = signal_tx.closed() => break,
+        };
+
+        let io = TokioIo::new(io);
+        let tower_service = app.clone().map_request(move |mut req: Request<Incoming>| {
+            req.extensions_mut().insert(ConnectInfo(remote_addr));
+            req.map(Body::new)
+        });
+        let hyper_service = TowerToHyperService::new(tower_service);
+        let signal_tx = signal_tx.clone();
+        let close_rx = close_rx.clone();
+
+        tokio::spawn(async move {
+            let mut builder = Builder::new(TokioExecutor::new());
+            // HTTP/1 与 HTTP/2（明文 h2c）都关闭 hyper 的自动 `Date`，由
+            // framework::date_header 按组件归属补齐。
+            builder.http1().auto_date_header(false);
+            builder.http2().auto_date_header(false);
+
+            let mut conn = pin!(builder.serve_connection_with_upgrades(io, hyper_service));
+            let mut shutting_down = false;
+
+            loop {
+                tokio::select! {
+                    result = conn.as_mut() => {
+                        if let Err(err) = result {
+                            tracing::trace!("failed to serve connection: {err:#}");
+                        }
+                        break;
+                    },
+                    _ = signal_tx.closed(), if !shutting_down => {
+                        shutting_down = true;
+                        conn.as_mut().graceful_shutdown();
+                    },
+                }
+            }
+
+            drop(close_rx);
+        });
+    }
+
+    drop(close_rx);
+    drop(listener);
+    close_tx.closed().await;
+}
+
+/// 带退避的 accept，口径同 axum 0.8 `serve::listener::handle_accept_error`：
+/// - 单条连接的瞬时错误（拒绝 / 中止 / 重置）静默重试，不记日志；
+/// - 其余错误（典型如文件描述符耗尽 `EMFILE`）记一条 error 日志并退避 1 秒，
+///   否则 `accept` 会立即连续失败、空转打满一个核并刷爆日志。
+///
+/// 退避发生在本 future 内部：外层 `select!` 仍可用停机信号打断它。
+async fn accept_with_backoff(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(accepted) => return accepted,
+            Err(err) if is_connection_error(&err) => continue,
+            Err(err) => {
+                log::error!("accept error: {err}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            },
+        }
+    }
+}
+
+fn is_connection_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_logger;
+    use std::sync::Mutex;
+
+    static RUST_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+    struct RustLogGuard(Option<String>);
+
+    impl RustLogGuard {
+        fn set(val: Option<&str>) -> Self {
+            let prev = std::env::var("RUST_LOG").ok();
+            // SAFETY: 进程内仅本模块测试经 RUST_LOG_LOCK 串行读写 RUST_LOG。
+            unsafe {
+                match val {
+                    Some(v) => std::env::set_var("RUST_LOG", v),
+                    None => std::env::remove_var("RUST_LOG"),
+                }
+            }
+            Self(prev)
+        }
+    }
+
+    impl Drop for RustLogGuard {
+        fn drop(&mut self) {
+            // SAFETY: 同上，持有 RUST_LOG_LOCK 期间恢复原值。
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("RUST_LOG", v),
+                    None => std::env::remove_var("RUST_LOG"),
+                }
+            }
+        }
+    }
+
+    fn matches(logger: &env_logger::Logger, level: log::Level, target: &str) -> bool {
+        let record = log::Record::builder().level(level).target(target).build();
+        logger.matches(&record)
+    }
+
+    #[test]
+    fn logger_honors_rust_log_and_defaults_to_info() {
+        let _lock = RUST_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 未设置 RUST_LOG 时默认 info
+        {
+            let _guard = RustLogGuard::set(None);
+            let logger = build_logger(None).build();
+            assert_eq!(logger.filter(), log::LevelFilter::Info);
+            assert!(matches(&logger, log::Level::Info, "_router"));
+            assert!(!matches(&logger, log::Level::Debug, "_router"));
+        }
+
+        // RUST_LOG=debug 生效
+        {
+            let _guard = RustLogGuard::set(Some("debug"));
+            let logger = build_logger(None).build();
+            assert_eq!(logger.filter(), log::LevelFilter::Debug);
+            assert!(matches(&logger, log::Level::Debug, "_router"));
+        }
+
+        // RUST_LOG=warn 收紧级别（info 被过滤）
+        {
+            let _guard = RustLogGuard::set(Some("warn"));
+            let logger = build_logger(None).build();
+            assert_eq!(logger.filter(), log::LevelFilter::Warn);
+            assert!(matches(&logger, log::Level::Warn, "_router"));
+            assert!(!matches(&logger, log::Level::Info, "_router"));
+        }
+
+        // 模块粒度过滤：RUST_LOG=error,_router=debug
+        {
+            let _guard = RustLogGuard::set(Some("error,_router=debug"));
+            let logger = build_logger(None).build();
+            assert!(matches(&logger, log::Level::Debug, "_router"));
+            assert!(!matches(&logger, log::Level::Info, "other_crate"));
+            assert!(matches(&logger, log::Level::Error, "other_crate"));
+        }
+    }
 }

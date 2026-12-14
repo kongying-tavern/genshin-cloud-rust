@@ -1,9 +1,11 @@
 //! DB-backed integration test for the `sys_user` domain — the template for all
 //! future domain DB tests (M1, PLAN.md §4).
 //!
-//! Gated on the `GCS_TEST_DB` env var: the CI `integration` job sets it and
-//! provisions a Postgres service; everywhere else this test skips cleanly so
-//! `cargo test --workspace` stays green without a database.
+//! Gated on the `GCS_TEST_DB` env var: the CI `DB integration` job sets
+//! `GCS_TEST_DB=1` (and `GCS_TEST_REDIS=1`) and provisions Postgres + Redis.
+//! When `GCS_TEST_DB` is set, Postgres connection failures fail closed (panic);
+//! when unset, this test skips cleanly so `cargo test --workspace` stays green
+//! without a database.
 //!
 //! What it verifies (the full DB harness, not just schema):
 //!   1. `connect_db_map()` connects to Postgres (Redis/MinIO degrade
@@ -35,9 +37,9 @@ use _utils::{
 };
 
 /// 自持连接映射：本 binary 只构建一次，**不写 `DB_CONN` 全局单例**——
-/// 连接注入重构的可测性验收点（测试隔离不依赖全局状态）。连接失败缓存
-/// 为 `None`，与原先 `init_db_conn` 失败后按「跳过」处理的语义一致。
-static MAP: OnceCell<Option<Arc<DatabaseConnectionMap>>> = OnceCell::const_new();
+/// 连接注入重构的可测性验收点（测试隔离不依赖全局状态）。`GCS_TEST_DB` 已设
+/// 置时连库失败直接 panic（fail-closed），不再缓存 `None` 静默跳过。
+static MAP: OnceCell<Arc<DatabaseConnectionMap>> = OnceCell::const_new();
 
 async fn map() -> Option<&'static DatabaseConnectionMap> {
     if std::env::var("GCS_TEST_DB").is_err() {
@@ -46,16 +48,13 @@ async fn map() -> Option<&'static DatabaseConnectionMap> {
     }
     let arc = MAP
         .get_or_init(|| async {
-            match _database::connect_db_map().await {
-                Ok(m) => Some(Arc::new(m)),
-                Err(e) => {
-                    eprintln!("skipped: connect_db_map failed: {e}");
-                    None
-                },
-            }
+            Arc::new(
+                _database::connect_db_map()
+                    .await
+                    .expect("GCS_TEST_DB is set, but connect_db_map failed"),
+            )
         })
-        .await
-        .as_ref()?;
+        .await;
     Some(arc)
 }
 
@@ -156,8 +155,8 @@ async fn user_db_round_trip() {
     let vo = user_fns::do_get_info(map, stub_auth(), id)
         .await
         .expect("do_get_info reads the seeded user");
-    assert_eq!(vo.username, "db_test_user");
-    assert_eq!(vo.role_id, SystemUserRole::MapUser);
+    assert_eq!(vo.user.username, "db_test_user");
+    assert_eq!(vo.user.role_id, SystemUserRole::MapUser);
 
     // ── do_update_password: wrong old password must fail ──────────────────────
     // 新密码满足最小长度策略（≥8 字符），确保失败来自旧密码校验而非密码策略
@@ -165,14 +164,14 @@ async fn user_db_round_trip() {
         map,
         stub_auth(),
         id,
-        "wrong_old_pw".into(),
-        "new_pw_123456".into(),
+        Some("wrong_old_pw".into()),
+        Some("new_pw_123456".into()),
     )
     .await;
-    assert!(
-        wrong_pw.is_err(),
-        "updating the password with a wrong old password must fail"
-    );
+    let err = wrong_pw.expect_err("updating the password with a wrong old password must fail");
+    // Java SysUserService.updatePassword（:143-145）：业务异常「密码错误」
+    //（HTTP 200 + errorStatus 500），不是真实 400。
+    assert_eq!(err.to_string(), "密码错误");
 
     // ── do_update_password: correct old password succeeds and the new
     //    password verifies ────────────────────────────────────────────────────
@@ -180,8 +179,8 @@ async fn user_db_round_trip() {
         map,
         stub_auth(),
         id,
-        "init_pw".into(),
-        "new_pw_123456".into(),
+        Some("init_pw".into()),
+        Some("new_pw_123456".into()),
     )
     .await
     .expect("update password with correct old password");
@@ -200,10 +199,10 @@ async fn user_db_round_trip() {
         "the old password must no longer verify"
     );
 
-    // ── do_kick_out: no-op degradation without Redis (must not error) ────────
+    // ── do_kick_out: revokes sessions when Redis is reachable, no-op otherwise ─
     user_fns::do_kick_out(map, stub_auth(), id.to_string())
         .await
-        .expect("kick_out degrades gracefully without Redis");
+        .expect("do_kick_out succeeds (revokes in Redis when reachable, degrades otherwise)");
 
     // ── do_delete (soft delete via delete_safety_by_id) ──────────────────────
     user_fns::do_delete(map, stub_auth(), id)
@@ -286,7 +285,6 @@ async fn user_db_round_trip() {
         .await
         .expect("get last")
         .data
-        .expect("payload")
         .expect("latest entry");
     assert_eq!(last.history_index, 1);
     assert_eq!(
@@ -346,7 +344,6 @@ async fn user_db_round_trip() {
         .await
         .expect("get last with dirty rows")
         .data
-        .expect("payload")
         .expect("entry from winner row");
     assert_eq!(dirty_last.archive, "\"dirty winner\"");
 
@@ -397,6 +394,214 @@ async fn user_db_round_trip() {
     assert!(deleted, "delete returns RBoolean true");
     let missing = archive_fns::do_get_history(map, auth.clone(), id, 1).await;
     assert!(missing.is_err(), "deleted slot reports 槽位不存在");
+
+    // ── User list search filters (Java SysUserDao.searchPage) ───────────────
+    // 真库验证 LIKE 子串匹配、%/_ 通配符转义、roleIds=[] 不过滤以及排序共存。
+    use _database::models::system::sys_action_log as action_log_model;
+    use _functions::functions::system::action_log as action_log_fns;
+    use _utils::models::{PageWindow, Pagination};
+    use sea_orm::ActiveValue::Set;
+
+    recreate_table(db)
+        .await
+        .expect("recreate sys_user for search assertions");
+    let pw_hash = _utils::bcrypt::generate_storage_password("init_pw").unwrap();
+    let seed_extra = |username: &str, nickname: &str, role: SystemUserRole| sys_user::ActiveModel {
+        id: NotSet,
+        version: Set(1),
+        create_time: Set(chrono::Utc::now().naive_utc()),
+        update_time: Set(None),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set(username.into()),
+        password: Set(pw_hash.clone()),
+        nickname: Set(Some(nickname.into())),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(role),
+        access_policy: Set(None),
+        remark: Set(None),
+    };
+    let u_wild = sys_user::Entity::insert(seed_extra(
+        "alpha_50%_user",
+        "a_nick_100%_val",
+        SystemUserRole::Admin,
+    ))
+    .exec(db)
+    .await
+    .expect("seed wildcard user")
+    .last_insert_id;
+    let u_plain = sys_user::Entity::insert(seed_extra(
+        "alphaX50XXuser",
+        "z_nickX100XXval",
+        SystemUserRole::MapManager,
+    ))
+    .exec(db)
+    .await
+    .expect("seed plain user")
+    .last_insert_id;
+
+    let page_10 = Pagination {
+        current: Some(1),
+        size: Some(10),
+    };
+    // 1. nickname 含 % 与 _：只命中字面量，不把 % / _ 当通配符放大到 u_plain
+    let by_nick = user_fns::do_list(
+        map,
+        auth.clone(),
+        page_10.clone(),
+        Some("100%_".into()),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("nickname substring search")
+    .data
+    .expect("page payload");
+    assert_eq!(by_nick["total"], 1);
+    assert_eq!(by_nick["record"][0]["id"], u_wild);
+
+    // 2. username 子串模糊匹配 + 通配符转义
+    let by_uname = user_fns::do_list(
+        map,
+        auth.clone(),
+        page_10.clone(),
+        None,
+        None,
+        None,
+        Some("50%_".into()),
+    )
+    .await
+    .expect("username substring search")
+    .data
+    .expect("page payload");
+    assert_eq!(by_uname["total"], 1);
+    assert_eq!(by_uname["record"][0]["id"], u_wild);
+
+    // 3. roleIds: [] 与 None 均不过滤，且排序生效
+    let all_empty_roles = user_fns::do_list(
+        map,
+        auth.clone(),
+        page_10.clone(),
+        Some("nick".into()),
+        Some(vec![]),
+        Some(vec!["nickname-".to_string()]),
+        None,
+    )
+    .await
+    .expect("empty roleIds means no filter")
+    .data
+    .expect("page payload");
+    assert_eq!(all_empty_roles["total"], 2);
+    assert_eq!(
+        all_empty_roles["record"][0]["id"], u_plain,
+        "nickname DESC orders z_nickX100XXval ahead of a_nick_100%_val"
+    );
+
+    // 4. 非空 roleIds 过滤
+    let only_mgr = user_fns::do_list(
+        map,
+        auth.clone(),
+        page_10.clone(),
+        None,
+        Some(vec![SystemUserRole::MapManager]),
+        None,
+        None,
+    )
+    .await
+    .expect("roleIds filter")
+    .data
+    .expect("page payload");
+    assert_eq!(only_mgr["total"], 1);
+    assert_eq!(only_mgr["record"][0]["id"], u_plain);
+
+    // ── Action log list (Java SysActionLogController + SysActionLogService) ─
+    recreate_action_log_table(db)
+        .await
+        .expect("recreate sys_action_log");
+    action_log_model::Entity::insert(action_log_model::ActiveModel {
+        id: NotSet,
+        version: Set(2),
+        create_time: Set(chrono::Utc::now().naive_utc()),
+        update_time: Set(None),
+        creator_id: Set(Some(u_wild)),
+        updater_id: Set(Some(u_plain)),
+        del_flag: Set(false),
+        user_id: Set(Some(u_wild)),
+        ipv4: Set(Some("203.0.113.9".into())),
+        device_id: Set("ua-test".into()),
+        action: Set("LOGIN".to_string()),
+        is_error: Set(false),
+        extra_data: Set(None),
+    })
+    .exec(db)
+    .await
+    .expect("seed action log");
+
+    let hit = action_log_fns::do_list(
+        map,
+        auth.clone(),
+        None,
+        Some("LOGIN".into()),
+        None,
+        None,
+        None,
+        None,
+        Pagination::default().resolve(),
+    )
+    .await
+    .expect("action log LOGIN query");
+    let hit_wire = serde_json::to_value(&hit).expect("serialize hit");
+    assert_eq!(hit_wire["data"]["total"], 1);
+    assert_eq!(hit_wire["data"]["record"][0]["action"], "LOGIN");
+    assert_eq!(hit_wire["data"]["record"][0]["version"], 2);
+    assert_eq!(hit_wire["data"]["record"][0]["creatorId"], u_wild);
+    assert_eq!(hit_wire["data"]["record"][0]["updaterId"], u_plain);
+    assert!(hit_wire["users"].get(u_wild.to_string()).is_some());
+    assert!(hit_wire["users"].get(u_plain.to_string()).is_some());
+
+    // 未知 action 字符串（如 "5"）走正常等值查询返回空分页（无 note 字段、非报错）
+    let miss = action_log_fns::do_list(
+        map,
+        auth.clone(),
+        None,
+        Some("5".into()),
+        None,
+        None,
+        None,
+        None,
+        PageWindow {
+            limit: 10,
+            offset: 0,
+            size: 10,
+        },
+    )
+    .await
+    .expect("action log unknown action query");
+    let miss_wire = serde_json::to_value(&miss).expect("serialize miss");
+    assert_eq!(
+        miss_wire["data"],
+        serde_json::json!({"total": 0, "size": 10, "record": []})
+    );
+    assert_eq!(miss_wire["users"], serde_json::json!({}));
+}
+
+/// Recreate the `sys_action_log` table (depends on `sys_user` already existing).
+async fn recreate_action_log_table(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
+    use _database::models::system::sys_action_log;
+    let schema = _database::default_schema();
+    db.execute_unprepared(&format!(
+        r#"DROP TABLE IF EXISTS "{schema}"."sys_action_log" CASCADE"#
+    ))
+    .await?;
+    let schema = Schema::new(sea_orm::DbBackend::Postgres);
+    let stmt: TableCreateStatement = schema.create_table_from_entity(sys_action_log::Entity);
+    db.execute_unprepared(&stmt.to_string(sea_orm::sea_query::PostgresQueryBuilder))
+        .await?;
+    Ok(())
 }
 
 /// Recreate the `sys_user_archive` table (self-contained, no FK ordering).

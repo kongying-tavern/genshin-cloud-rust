@@ -2,7 +2,8 @@
 name = "genshin-cloud-tests"
 version.workspace = true
 edition.workspace = true
-publish = false
+publish.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 
@@ -43,6 +44,11 @@ rustls = { workspace = true }
 # （mock feature 只开代码门，无新增传递依赖；与上方 [dependencies] 的
 # sea-orm 在测试目标上合并特性）。
 sea-orm = { workspace = true, features = ["mock"] }
+# Source guard: walks the workspace AST to require every integer compared with
+# an entity column to carry the column's width (both already in the lock
+# through the sea-orm macros; no new crate).
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }
 tokio-test = "^0.4"
 # ServiceExt::oneshot — drives the assembled Router in http_layer without a
 # real listener (same 0.5 line the workspace already locks via axum).
@@ -80,9 +86,10 @@ name = "api_db"
 path = "tests/api_db_test.rs"
 
 # MinIO-backed res-upload test. Same GCS_TEST_DB gate plus a reachable MinIO
-# instance (MINIO_ACCESS_KEY / MINIO_SECRET_KEY set). Skips when either is
-# missing — CI provisions Postgres and Redis but no MinIO service, so this
-# stays green there while the *_db tests below run for real.
+# instance (MINIO_ACCESS_KEY / MINIO_SECRET_KEY set). Skips only when
+# GCS_TEST_DB is unset; with it set, a missing Postgres or MinIO fails the
+# test. CI's DB integration job provisions no MinIO service, so it does not
+# run this target.
 [[test]]
 name = "res_db"
 path = "tests/res_db_test.rs"
@@ -103,10 +110,18 @@ path = "tests/jwks_rotation_test.rs"
 name = "wire_format"
 path = "tests/wire_format_test.rs"
 
-# Redis second-level BinaryMD5 cache test. Same GCS_TEST_DB gate plus a
-# reachable Redis (backend's redis_conn must be Some). Skips when either is
-# missing; CI's `integration` job provisions Postgres + Redis, so it runs
-# there.
+# Response-envelope wire tests. No DB: every list function of the envelope
+# domains (history / icon / icon_type / item / item_common / notice / user /
+# invitation) is driven against a scripted sea-orm `MockDatabase`, asserting
+# the Java `R` envelope (message "成功", `users` dictionary) and the
+# `PageListVo { record, total, size }` shape of a body-less request.
+[[test]]
+name = "response_envelope"
+path = "tests/response_envelope_test.rs"
+
+# Redis second-level BinaryMD5 cache test. Same GCS_TEST_DB gate (Postgres
+# required when set) plus GCS_TEST_REDIS: with both set, an unreachable Redis
+# fails the test instead of skipping. CI's `DB integration` job sets both.
 [[test]]
 name = "redis_cache_db"
 path = "tests/redis_cache_db_test.rs"
@@ -118,6 +133,14 @@ path = "tests/redis_cache_db_test.rs"
 name = "write_integrity_db"
 path = "tests/write_integrity_db_test.rs"
 
+# Source guard, no DB: sqlx caches prepared statements by SQL text and never
+# re-checks the bound types on a cache hit, so two call sites behind the same
+# SQL text must bind the same integer width. Every column comparison with an
+# integer literal is required to spell the column's Rust type (`-1i64`).
+[[test]]
+name = "source_guard"
+path = "tests/source_guard_test.rs"
+
 # HTTP-layer oneshot test — the first router-level test. Drives the Router
 # assembled by `_router::routes::router()` directly via
 # `tower::ServiceExt::oneshot`: no port, no DB. Covers route mounting, the
@@ -127,3 +150,112 @@ path = "tests/write_integrity_db_test.rs"
 [[test]]
 name = "http_layer"
 path = "tests/http_layer_test.rs"
+
+# HTTP framework-layer oneshot test — Spring Boot / Spring Security wire
+# parity shared by every route (`packages/router/src/framework.rs`): the
+# default security / no-cache response headers, the Spring error body for
+# unknown routes (404) and axum's framework-level rejections (400 / 405 /
+# 415), and the `Vary` header contract. Same oneshot setup, no DB.
+[[test]]
+name = "http_framework"
+path = "tests/http_framework_test.rs"
+
+# Write-path validation parity tests (area / marker / marker_link / device /
+# invitation / score against the Java `@RequestBody` semantics). The wire-shape
+# and function-level guard tests need no database; the last test is DB-backed
+# (Java listArea traversal / ordering, merge-on-update, linkage round trip),
+# self-skips without GCS_TEST_DB and only ever touches its own `cstream_*` rows
+# (never drops or truncates tables), so it also runs on the CI `integration` job.
+[[test]]
+name = "write_validation"
+path = "tests/write_validation_test.rs"
+
+# DB-backed OAuth client authentication test (the `/oauth/token` client check
+# against `oauth_client_details`). Same GCS_TEST_DB gate as user_db; creates the
+# table from the entity DDL, seeds `parityb_`-prefixed client rows and asserts
+# `{noop}` / `{bcrypt}` secrets, grant authorization, soft delete and the
+# fail-closed behaviour when the lookup itself fails. Skips without a database.
+[[test]]
+name = "oauth_client_db"
+path = "tests/oauth_client_db_test.rs"
+
+# Route-level role-gate oneshot test (wave-1 authz fixes): named-role tokens
+# (MAP_MANAGER / MAP_USER / VISITOR) plus the anonymous client-credentials
+# identity against the Java gateway matrix — the MAP_USER group paths
+# (/system/role/list, /system/user/info|update|update_password,
+# /system/archive/**, /api/history/get/list) and the notice write paths at
+# MAP_MANAGER. The auth middleware's global DB_CONN mock is preloaded with one
+# sys_user row per named-token request; no live database.
+[[test]]
+name = "auth_gate"
+path = "tests/auth_gate_test.rs"
+
+# DB-backed system-domain contract tests (wave-1 authz/system fixes): action_log
+# extra_data of any JSON shape, user/info authorization + full VO, history
+# time filters in milliseconds, the notice write contract (channel gate /
+# partial update / updater_id / missing-row deletes), and archive slot
+# messages. Same GCS_TEST_DB gate as user_db; skips without a database.
+[[test]]
+name = "system_contract_db"
+path = "tests/system_contract_db_test.rs"
+
+# Tag / tag_type / icon_tag-cache domain tests (wave 2 T4, Rust-only domain):
+# the /api/tag/add envelope, the tag list's typeIdList/url, the tag_type list
+# parent condition, the optimistic-lock version, and the cache purge — mock
+# tests always run; the real-DB round trip and the tag_doc cache-purge check
+# skip without GCS_TEST_DB and only touch their own `w2tag*` rows.
+[[test]]
+name = "tag_domain"
+path = "tests/tag_domain_test.rs"
+
+# Marker create-path validation parity (PUT /api/marker/single): the empty-body
+# junk-marker guard must reject before any query. Mock-based cases run
+# everywhere; the DB case is gated on GCS_TEST_DB like the other *_db suites.
+[[test]]
+name = "marker_create_validation"
+path = "tests/marker_create_validation_test.rs"
+
+# Config-trap regressions (wave 2 S6): the boolean switches parse through one
+# truth table (TRUST_PROXY_HEADERS, REDIS_REQUIRED), a malformed proxy header
+# falls back instead of answering 500, and REDIS_REQUIRED=true fails closed
+# when no Redis connection exists. Own process for the env vars it sets.
+[[test]]
+name = "config_traps_test"
+path = "tests/config_traps_test.rs"
+
+# Score-generation parity (wave 2 T8): a hand-computed minimal dataset is
+# pushed through the generate path and the resulting score_stat rows are
+# compared key-by-key with the Java projection (null-normalised diff keys,
+# audit keys in the final snapshot, unconditional chars keys). Same GCS_TEST_DB
+# gate as the other *_db suites; only touches its own tables.
+[[test]]
+name = "score_parity_test"
+path = "tests/score_parity_test.rs"
+
+# ICON_PROXY_BASE image rewrite unit tests (wave 2 T3): the rewrite is a
+# Rust-only feature with no Java baseline, so the contract is self-consistency
+# and idempotence — source URLs wrap once, already-proxied URLs (including the
+# historical nested wraps) stay fixed points, urlVariants values follow the
+# main url, and malformed inputs never panic. Pure functions, no database.
+[[test]]
+name = "icon_proxy_test"
+path = "tests/icon_proxy_test.rs"
+
+# Pagination and list-filter parity (wave 2 T2): the shared page window
+# (defaults, negative / zero / oversize / numeric-string sizes, page-one
+# offsets), the verbatim typeIdList lists of icon_type / item_type and the
+# lenient sort keys of the user / action-log lists, asserted against scripted
+# sea-orm mocks. No database.
+[[test]]
+name = "pagination_test"
+path = "tests/pagination_test.rs"
+
+# DB-backed login-policy regression suite (wave-2 T9): the Java
+# SysUserDeviceService / AccessPolicyTester semantics (block only BLOCKED rows,
+# pass_allow over VALID rows, OR/AND folding with truncation), (IP, UA) device
+# row keying, login audit is_error/accessPaths, SKIP_ACCESS_POLICY, the
+# update_password empty-password messages and the admin register field surface.
+# Same GCS_TEST_DB gate as user_db; skips without a database.
+[[test]]
+name = "login_policy_db"
+path = "tests/login_policy_db_test.rs"

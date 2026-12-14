@@ -184,7 +184,7 @@ async fn probe_redis(client: &redis::Client) -> bool {
 /// One-line access log + HTTP metrics for every request.
 ///
 /// Mounted outermost in [`super::router`] so the status it observes is the
-/// final one (including `TimeoutLayer` 408s and fallback 501s), and mounted
+/// final one (including `TimeoutLayer` 408s and fallback 404s), and mounted
 /// exactly once so no other layer duplicates the line.
 pub async fn access_log(request: Request, next: Next) -> Response {
     let started = Instant::now();

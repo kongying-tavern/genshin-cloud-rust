@@ -13,14 +13,14 @@ use _utils::{
     errors::DomainError,
     jwt::AuthInfo,
     models::{
-        IconTypeAddRequest, IconTypeUpdateRequest,
+        IconTypeAddRequest, IconTypeUpdateRequest, audit_user_ids,
         icon_type::{IconTypeListRequest, IconTypeListResponse, IconTypeVO},
         wrapper::CommonResponse,
     },
 };
 
-/// Java `IconTypeService` 同文案：禁止自身父子。
-fn check_id_parent(id: i64, parent_id: i64) -> Result<()> {
+/// Java `IconTypeService` 同文案：禁止自身父子（含 `Objects.equals(null, null)`）。
+fn check_id_parent(id: Option<i64>, parent_id: Option<i64>) -> Result<()> {
     if id == parent_id {
         return Err(
             DomainError::Business("图标类型ID不允许与父ID相同，会造成自身父子".into()).into(),
@@ -30,10 +30,14 @@ fn check_id_parent(id: i64, parent_id: i64) -> Result<()> {
 }
 
 /// 父级存在（id > 0）时直接设置 isFinal（Java updateIconTypeIsFinal）。
-/// 实现统一见 super::set_derived_is_final；沿用本域吞错语义（失败静默，
-/// 与原实现一致），调用点不感知错误。
-async fn set_parent_is_final(db: &sea_orm::DatabaseConnection, parent_id: i64, is_final: bool) {
-    let _ = super::set_derived_is_final(
+/// 实现统一见 super::set_derived_is_final；失败向上传播（调用方在事务内，
+/// 重算失败必须回滚，不能再静默吞掉）。
+async fn set_parent_is_final<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    parent_id: i64,
+    is_final: bool,
+) -> Result<()> {
+    super::set_derived_is_final(
         db,
         icon_type_model::Entity,
         icon_type_model::Column::Id,
@@ -43,33 +47,32 @@ async fn set_parent_is_final(db: &sea_orm::DatabaseConnection, parent_id: i64, i
         parent_id,
         is_final,
     )
-    .await;
+    .await
 }
 
 /// 父级 isFinal 重算（Java recalculateIconTypeIsFinal）：
 /// 剩余子级数 == (before_modify ? 1 : 0) 时置 true，否则 false。
-async fn recalc_parent_is_final(
-    db: &sea_orm::DatabaseConnection,
+async fn recalc_parent_is_final<C: sea_orm::ConnectionTrait>(
+    db: &C,
     parent_id: i64,
     before_modify: bool,
-) {
-    if parent_id == 0 {
-        return;
+) -> Result<()> {
+    if parent_id <= 0 {
+        return Ok(());
     }
     let count = icon_type_model::Entity::find_safety()
         .filter(icon_type_model::Column::ParentId.eq(parent_id))
         .count(db)
-        .await
-        .unwrap_or(0);
+        .await?;
     let target = if before_modify {
         count == 1
     } else {
         count == 0
     };
-    set_parent_is_final(db, parent_id, target).await;
+    set_parent_is_final(db, parent_id, target).await
 }
 
-// 更新图标类型（Java updateIconType：自环校验 + 父级 isFinal 联动 + 自身重算）
+// 更新图标类型（Java IconTypeService.updateIconType:111-137：自环校验 + 父级 isFinal 联动 + 自身重算）
 pub async fn do_update(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -79,7 +82,11 @@ pub async fn do_update(
     let pg = &db.pg_conn;
     check_id_parent(payload.id, payload.base.parent_id)?;
 
-    let Some(item) = icon_type_model::Entity::find_safety_by_id(payload.id)
+    let Some(id) = payload.id else {
+        // Java：id 为空且与 parentId 不等时 selectOne 返回 null → data:false
+        return Ok(CommonResponse::new(Ok(false)));
+    };
+    let Some(item) = icon_type_model::Entity::find_safety_by_id(id)
         .one(pg)
         .await?
     else {
@@ -87,56 +94,119 @@ pub async fn do_update(
         return Ok(CommonResponse::new(Ok(false)));
     };
 
-    // 父级变化时联动新旧父级的末端标志
-    if item.parent_id != payload.base.parent_id {
-        set_parent_is_final(pg, payload.base.parent_id, false).await;
-        recalc_parent_is_final(pg, item.parent_id, true).await;
+    // 乐观锁（Java IconTypeService.updateIconType:133-136 忽略 updateById 影响行数
+    // 静默返回 true；本实现保留严格业务错误「数据已更新，请刷新后重试」，避免静默丢更新）。
+    if let Some(v) = payload.version
+        && v != item.version
+    {
+        return Err(DomainError::Business("数据已更新，请刷新后重试".into()).into());
+    }
+
+    // 父子环防护：Java 只挡自指，这里额外挡「挂到自己的后代下」。
+    if let Some(new_parent_id) = payload.base.parent_id
+        && super::creates_parent_cycle(
+            pg,
+            icon_type_model::Entity,
+            icon_type_model::Column::Id,
+            icon_type_model::Column::ParentId,
+            icon_type_model::Column::DelFlag,
+            id,
+            new_parent_id,
+        )
+        .await?
+    {
+        return Err(DomainError::Business(
+            "不能把图标类型移动到自己的子类型下，会造成父子环".into(),
+        )
+        .into());
+    }
+
+    // Java `updateIconType` 是 `@Transactional`：新旧父级末端标志与本类型行一起
+    // 提交或回滚。
+    let txn = pg.begin().await?;
+    // 父级显式变更时联动新旧父级的末端标志（parentId 缺省时保持原父级不动）
+    if let Some(new_parent_id) = payload.base.parent_id
+        && item.parent_id != new_parent_id
+    {
+        set_parent_is_final(&txn, new_parent_id, false).await?;
+        recalc_parent_is_final(&txn, item.parent_id, true).await?;
     }
 
     let mut am: icon_type_model::ActiveModel = item.into();
-    am.name = Set(payload.base.name);
-    am.parent_id = Set(payload.base.parent_id);
+    // 审计字段（Java MybatisPlusMetaObjectHandler.updateFill）：修改时设置 update 组
+    am.updater_id = Set(Some(auth.info.id));
+    if let Some(v) = payload.version {
+        am.version = Set(v);
+    }
+    // Java BeanUtils.copyNotNull：缺省 / null 的 name 与 parentId 保持库中原值
+    if let Some(name) = payload.base.name {
+        am.name = Set(name);
+    }
+    if let Some(parent_id) = payload.base.parent_id {
+        am.parent_id = Set(parent_id);
+    }
     // Java updateIconTypeIsFinal(iconType)：请求中的 isFinal 会被重算覆盖 ——
     // 无子级才是末端
     let children = icon_type_model::Entity::find_safety()
-        .filter(icon_type_model::Column::ParentId.eq(payload.id))
-        .count(pg)
+        .filter(icon_type_model::Column::ParentId.eq(id))
+        .count(&txn)
         .await?;
     am.is_final = Set(children == 0);
-    icon_type_model::Entity::update_safety_strict(am, pg).await?;
+    icon_type_model::Entity::update_safety_strict(am, &txn).await?;
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
 
-// 列表（Java listIconType：typeIdList 为 null 时默认查根分类 parent IN (-1)）
+// 列表（Java IconTypeService.listIconType，IconTypeService.java:48-57：
+// typeIdList 为 null → `parentId IN (-1)`（根分类）；**非 null 时数组原样进
+// `parentId IN (...)`** —— 不滤负数、不回退根分类，`[-1, 5]` 同时取根分类与
+// 5 的子级）
 pub async fn do_list(
     db: &DatabaseConnectionMap,
     _auth: AuthInfo,
     payload: IconTypeListRequest,
 ) -> Result<CommonResponse<IconTypeListResponse>> {
     let db = &db.pg_conn;
+    // 分页（Java PageAndTypeSearchDto：current=0、size=10；MyBatis-Plus
+    // `size<0` 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
+    let win = payload.page.resolve();
     let mut query = icon_type_model::Entity::find_safety();
     match payload.type_id_list {
-        // Java：null → Collections.singletonList(-1L)（根分类）；不回退全量
+        // Java：null → Collections.singletonList(-1L)（根分类）；不回退全量。
+        // 字面量必须带 i64 后缀：它与修改 / 删除路径的 `ParentId.eq(<i64 id>)`
+        // 是同一句 SQL，而 sqlx 按 SQL 文本缓存预编译语句、命中后不再核对参数
+        // 类型——宽度不同，同一连接上后到的那种调用会一直失败。
         None => {
-            query = query.filter(icon_type_model::Column::ParentId.eq(-1));
+            query = query.filter(icon_type_model::Column::ParentId.eq(-1i64));
         },
+        // Java：MyBatis-Plus 3.5.3.1 对空集合生成 `parentId IN ()` 的非法 SQL
+        //（AbstractWrapper.inExpression 空集合返回 `()`），PostgreSQL 直接报错
+        // 500。Rust 不复刻该崩溃：空 IN 集合逻辑上不命中任何行，返回空页
+        //（total=0、record=[]，响应字段集不变）—— 登记偏离。
+        Some(ids) if ids.is_empty() => {
+            return Ok(CommonResponse::new(Ok(IconTypeListResponse {
+                total: 0,
+                size: win.size,
+                items: vec![],
+            })));
+        },
+        // 有值（含 -1 / 0 / 负数与正数混用）时按 Java 原样过滤：先滤掉 t > 0
+        // 以外的值、滤空退回根分类的旧行为会把 `[-1, 5]` 缩成 `IN (5)` ——
+        // 丢掉根分类（评测报告「分类列表过滤」项）。
         Some(ids) => {
-            let parents: Vec<i64> = ids.into_iter().filter(|&t| t > 0).collect();
-            if parents.is_empty() {
-                query = query.filter(icon_type_model::Column::ParentId.eq(-1));
-            } else {
-                query = query.filter(icon_type_model::Column::ParentId.is_in(parents));
-            }
+            query = query.filter(icon_type_model::Column::ParentId.is_in(ids));
         },
     }
 
+    // Java 侧没有 ORDER BY（PageAndTypeSearchDto：current=0、size=10）：不加
+    // 隐式排序，无参请求取到的行集才与 Java 一致。
     let total = query.clone().count(db).await? as i64;
-    let size = payload.page.size.unwrap_or(10).min(200) as u64;
-    let current = payload.page.current.unwrap_or(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
 
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = query.limit(win.limit).offset(win.offset).all(db).await?;
+    // Java IconTypeController.listIconType：对当前页记录各调一次 appendUser
+    //（creatorId、updaterId）。
+    let user_ids = audit_user_ids(&items, |it| it.creator_id, |it| it.updater_id);
     let mut arr = Vec::with_capacity(items.len());
     for it in items {
         arr.push(IconTypeVO {
@@ -148,18 +218,19 @@ pub async fn do_list(
                 .map(|dt| dt.and_utc().timestamp_millis() as f64),
             creator_id: it.creator_id,
             updater_id: it.updater_id,
-            del_flag: it.del_flag,
 
             name: it.name,
             parent_id: it.parent_id,
             is_final: it.is_final,
         });
     }
+    let users = super::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(IconTypeListResponse {
         total,
-        size: size as i64,
+        size: win.size,
         items: arr,
-    })))
+    }))
+    .with_users(users))
 }
 
 // 删除（Java deleteIconType：递归删除整棵子树 + 图标类型关联 + 父级 isFinal 重算）
@@ -226,9 +297,11 @@ pub async fn do_delete(
         }
         now = children;
     }
+    // 父级 is_final 重算必须在同一事务内：提交后再算，一旦计数或更新失败
+    // 就会永久留下「子级已删、父级仍非末端」的状态且无法回滚。此前这里在
+    // commit 之后用自动提交连接重算，属于事务边界画错。
+    recalc_parent_is_final(&txn, parent_id, false).await?;
     txn.commit().await?;
-
-    recalc_parent_is_final(pg, parent_id, false).await;
     super::binary_doc::invalidate_doc_cache(db).await;
     Ok(CommonResponse::new(Ok(true)))
 }
@@ -243,6 +316,10 @@ pub async fn do_add(
     let pg = &db.pg_conn;
     let now = chrono::Utc::now().naive_utc();
 
+    // Java `IconTypeService.addIconType:82-85`：新增时 id 为 null，`parentId` 也缺省
+    // 时 `Objects.equals(null, null)` 成立，报自环错误——不会静默建出一个根分类。
+    check_id_parent(None, payload.parent_id)?;
+    let parent_id = payload.parent_id.unwrap_or(-1);
     let active = icon_type_model::ActiveModel {
         version: Set(1),
         id: NotSet,
@@ -253,15 +330,18 @@ pub async fn do_add(
         updater_id: Set(Some(auth.info.id)),
         del_flag: Set(false),
 
-        name: Set(payload.name),
-        parent_id: Set(payload.parent_id),
+        name: Set(payload.name.unwrap_or_default()),
+        parent_id: Set(parent_id),
         // Java withIsFinal(true)：新增节点无子级，必为末端
         is_final: Set(true),
     };
 
-    let res = active.insert(pg).await?;
+    // Java `addIconType` 是 `@Transactional`：类型行与父级末端标志一起提交。
+    let txn = pg.begin().await?;
+    let res = active.insert(&txn).await?;
     // 父级不再是末端
-    set_parent_is_final(pg, payload.parent_id, false).await;
+    set_parent_is_final(&txn, parent_id, false).await?;
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     Ok(res.id)
 }

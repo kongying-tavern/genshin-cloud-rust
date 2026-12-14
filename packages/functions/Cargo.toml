@@ -1,7 +1,8 @@
 [package]
-authors = ["langyo <langyo.china@gmail.com>"]
-edition = "2024"
-publish = false
+authors.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
 name = "_functions"
 version.workspace = true
 
@@ -20,8 +21,8 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 bcrypt = { workspace = true }
 bytes = { workspace = true }
-bzip2 = { workspace = true }
 chrono = { workspace = true }
+encoding_rs = "0.8"
 env_logger = { workspace = true }
 flate2 = { workspace = true }
 jsonwebtoken = { workspace = true }
@@ -31,9 +32,13 @@ minio = { workspace = true }
 moka = { workspace = true }
 once_cell = { workspace = true }
 redis = { workspace = true }
+reqwest = { workspace = true }
 sea-orm = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# sha2 / md5：复刻 Java 邀请码签名格式（sha256 + md5，均为无密钥的格式兼容，
+# 非安全控制）。两个 crate 都已在 Cargo.lock 中（经 rsa / 上游依赖带入）。
+sha2 = "^0.10"
 strum = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

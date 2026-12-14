@@ -1,5 +1,6 @@
 use anyhow::{Result, anyhow};
 use chrono::Utc;
+use once_cell::sync::Lazy;
 use std::net::SocketAddr;
 
 use sea_orm::{
@@ -14,9 +15,11 @@ use _utils::{
     db_operations::SafeEntityTrait,
     errors::DomainError,
     jwt::AuthInfo,
-    models::{CommonResponse, Pagination, SysUserVO},
+    // SysUserListVo = Java `SysUserVo` 的完整 12 字段（列表端点与 do_get_info
+    // 共用）；`SysUserVO` 仍作为 JWT/Redis 会话载荷在别处使用。
+    models::{CommonResponse, PageWindow, Pagination, SysUserListVo},
     text::escape_like,
-    types::{AccessPolicyItemEnum, SystemUserRole, UserSort},
+    types::{AccessPolicyItemEnum, SystemUserRole},
 };
 
 // 业务处理函数
@@ -31,40 +34,166 @@ fn ensure_password_policy(password: &str) -> Result<()> {
     Ok(())
 }
 
+/// Java `StrUtil.isBlank`：null / 空串 / 全空白 → None，否则返回原文。
+fn non_blank(text: Option<String>) -> Option<String> {
+    text.filter(|v| !v.trim().is_empty())
+}
+
+/// Java `StrUtil.isEmpty`（UserUtils.checkPasswordParamEmpty 用它）：null /
+/// 空串 → None。注意与 [`non_blank`] 不同：纯空白串不是「空」，照 Java 一样
+/// 放行到后续校验（旧密码比对 / 弱密码策略）。
+fn non_empty(text: Option<String>) -> Option<String> {
+    text.filter(|v| !v.is_empty())
+}
+
+/// Java `UserUtils.checkRegisterQQParam`：`[1-9]\d{4,10}`（纯 ASCII 数字，
+/// 5–11 位，首位非 0）。
+fn is_valid_qq(qq: &str) -> bool {
+    let bytes = qq.as_bytes();
+    (5..=11).contains(&bytes.len())
+        && matches!(bytes[0], b'1'..=b'9')
+        && bytes[1..].iter().all(|b| b.is_ascii_digit())
+}
+
+/// QQ 头像/昵称接口响应（供 `do_register_qq_with_fetcher` 注入假实现做单测，
+/// 避免测试期发起真实网络请求）。
+#[derive(Debug, Clone)]
+pub struct QqPortraitResponse {
+    pub status: u16,
+    pub body_bytes: Vec<u8>,
+}
+
+/// 可注入的 QQ 信息拉取器。
+pub trait QqPortraitFetcher: Send + Sync {
+    fn fetch<'a>(
+        &'a self,
+        qq: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::result::Result<QqPortraitResponse, String>>
+                + Send
+                + 'a,
+        >,
+    >;
+}
+
+/// QQ 号核验共用的 HTTP 客户端（5 秒超时，进程内只建一次）：工作区的 reqwest
+/// 启用了 `rustls-native-certs`，每次请求新建客户端都要重新加载系统根证书，
+/// 也拿不到连接池。
+static QQ_PORTRAIT_CLIENT: Lazy<Result<reqwest::Client, String>> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())
+});
+
+/// 生产默认实现：调用腾讯 `cgi_get_portrait.fcg`（5 秒超时）。
+pub struct ReqwestQqPortraitFetcher;
+
+impl QqPortraitFetcher for ReqwestQqPortraitFetcher {
+    fn fetch<'a>(
+        &'a self,
+        qq: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::result::Result<QqPortraitResponse, String>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let client = QQ_PORTRAIT_CLIENT.as_ref().map_err(|e| e.clone())?;
+            let url = format!("https://r.qzone.qq.com/fcg-bin/cgi_get_portrait.fcg?uins={qq}");
+            let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let body_bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+            Ok(QqPortraitResponse { status, body_bytes })
+        })
+    }
+}
+
+const ERR_QQ_SERVER_UNREACHABLE: &str = "服务器无法连接qq服务器，请先检查使用的qq号是否正确";
+const ERR_QQ_INVALID_NUMBER: &str = "QQ号有误，请使用真实的QQ号进行注册";
+
+/// 对齐 Java `SysUserService.registerByQQ` 的 QQ 号核验与昵称解析：
+/// - 非 200 / 网络失败 / 响应体不含 `portraitCallBack` → `ERR_QQ_SERVER_UNREACHABLE`；
+/// - 截去 `portraitCallBack(`（17 字节）与末尾 `)` 后按 JSON 解析，取 `obj[qq][6]`
+///   作为昵称；任意解析异常 → `ERR_QQ_INVALID_NUMBER`。
+pub async fn verify_qq_portrait(fetcher: &dyn QqPortraitFetcher, qq: &str) -> Result<String> {
+    let resp = fetcher
+        .fetch(qq)
+        .await
+        .map_err(|_| DomainError::Business(ERR_QQ_SERVER_UNREACHABLE.into()))?;
+    if resp.status != 200 {
+        return Err(DomainError::Business(ERR_QQ_SERVER_UNREACHABLE.into()).into());
+    }
+    let (body, _, _) = encoding_rs::GBK.decode(&resp.body_bytes);
+    if !body.contains("portraitCallBack") {
+        return Err(DomainError::Business(ERR_QQ_SERVER_UNREACHABLE.into()).into());
+    }
+    let Some(json_slice) = body.get(17..body.len().saturating_sub(1)) else {
+        return Err(DomainError::Business(ERR_QQ_INVALID_NUMBER.into()).into());
+    };
+    let parsed: serde_json::Value = serde_json::from_str(json_slice)
+        .map_err(|_| DomainError::Business(ERR_QQ_INVALID_NUMBER.into()))?;
+    let nickname = parsed
+        .as_object()
+        .and_then(|obj| obj.get(qq))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.get(6))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| DomainError::Business(ERR_QQ_INVALID_NUMBER.into()))?;
+    Ok(nickname.to_string())
+}
+
+/// 管理员注册（`POST /system/user/register`，Java `SysUserController.registerUser`
+/// → `SysUserService.register`）。
+///
+/// 请求字段面对齐 Java `SysUserRegisterVo`（只有 `username` / `password`，
+/// SysUserRegisterVo.java:13-25；Jackson 忽略未知字段）：`accessPolicy` /
+/// `logo` / `remark` 一律**忽略**——注册通道不能给人预置风控策略或资料；
+/// `remark` 落 NULL（Java 插入时该列没有值）。`roleId` 同样忽略、恒 MAP_USER。
+/// `creatorId` / `updaterId` 记调用者（Java `MybatisPlusMetaObjectHandler`
+/// insertFill 把 header `userId` 填入，MybatisPlusMetaObjectHandler.java:30-38）。
 pub async fn do_register(
     db: &DatabaseConnectionMap,
-    _auth: AuthInfo,
-    access_policy: Option<Vec<AccessPolicyItemEnum>>,
-    logo: Option<String>,
-    remark: Option<String>,
-    username: String,
-    password: String,
+    auth: AuthInfo,
+    _access_policy: Option<Vec<AccessPolicyItemEnum>>,
+    _logo: Option<String>,
+    _remark: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
 ) -> Result<CommonResponse<i64>> {
-    // 密码最小强度：先于任何查重 / bcrypt 工作拒绝弱密码
+    // Java UserUtils.checkRegisterParamEmpty：用户名或密码空白即拒绝
+    let (Some(username), Some(password)) = (non_blank(username), non_blank(password)) else {
+        return Err(
+            DomainError::Business("请检查注册参数，不允许空用户名或者空密码".into()).into(),
+        );
+    };
+    // 密码最小强度（Rust 独有安全加固，置于空白校验之后）：先于查重 / bcrypt 拒绝弱密码
     ensure_password_policy(&password)?;
     let db = &db.pg_conn;
 
-    // 注册前查重（应用层）：username 已被占用（未软删）则拒绝，防重复用户名
-    // 落库后 oauth_password_login 的 .one() 按名匹配取到错误账户。
+    // 注册前查重（应用层）：username 已被占用（未软删）则拒绝，对齐 Java 文案
     let username_taken = sys_user_model::Entity::find_safety()
         .filter(sys_user_model::Column::Username.eq(&username))
         .count(db)
         .await?
         > 0;
     if username_taken {
-        return Err(DomainError::Business("username exists".into()).into());
+        return Err(DomainError::Business("用户已存在，请检查是否输入正确".into()).into());
     }
 
     let now = Utc::now().naive_utc();
     let am = sys_user_model::ActiveModel {
         version: Set(1),
         id: NotSet,
-        // 审计字段：新增时 create/update 两组全部设置；自助注册/邀请码消费时尚无
-        // 操作者行（新用户 ID 插入前不存在，FK 不接受 0）——记 NULL 表示系统/匿名
+        // 审计字段：新增时 create/update 两组全部设置。操作者是调用本接口的
+        // 管理员（Java insertFill 用 header userId）。
         create_time: Set(now),
         update_time: Set(Some(now)),
-        creator_id: Set(None),
-        updater_id: Set(None),
+        creator_id: Set(Some(auth.info.id)),
+        updater_id: Set(Some(auth.info.id)),
         del_flag: Set(false),
 
         username: Set(username),
@@ -72,13 +201,13 @@ pub async fn do_register(
         nickname: Set(None),
         qq: Set(None),
         phone: Set(None),
-        logo: Set(logo),
-        // Java SysUserService.registerUser 恒以 MAP_USER 落库：注册接口虽归
+        logo: Set(None),
+        // Java SysUserService.register 恒以 MAP_USER 落库（:54-57）：注册接口虽归
         // MAP_MANAGER 使用，但管理员也不能借注册直接造出高权账号（越权面）。
         // 请求中的 roleId 一律忽略；提权只能走 /system/user/update（仅 Admin）。
         role_id: Set(SystemUserRole::MapUser),
-        access_policy: Set(access_policy.map(_utils::types::AccessPolicyList)),
-        remark: Set(Some(remark.unwrap_or_default())),
+        access_policy: Set(None),
+        remark: Set(None),
     };
 
     let res = sys_user_model::Entity::insert(am).exec(db).await?;
@@ -92,62 +221,88 @@ pub async fn do_register_qq(
     access_policy: Option<Vec<AccessPolicyItemEnum>>,
     logo: Option<String>,
     remark: Option<String>,
-    username: String,
-    password: String,
-    // 与 Java 契约一致：username 即 QQ 号；qq 字段缺省时取 username。
-    // 不做腾讯 OAuth openid 语义（openid 需服务端授权码换取，客户端自报不可信）。
+    username: Option<String>,
+    password: Option<String>,
     qq: Option<String>,
 ) -> Result<CommonResponse<i64>> {
-    // 公开端点限流：每 IP 每小时最多 10 次注册。注册路径含两次查重 +
-    // bcrypt cost-12（~250ms CPU），无限流时是公开的 CPU 放大面，先于
-    // 任何 DB 工作拒绝滥用。
-    super::rate_limit::enforce_ip_rate_limit(db, "register_qq", ip, 10, 3600).await?;
-    // 密码最小强度：与 do_register 一致
-    ensure_password_policy(&password)?;
-    let db = &db.pg_conn;
-    let qq = qq.unwrap_or_else(|| username.clone());
+    do_register_qq_with_fetcher(
+        db,
+        ip,
+        access_policy,
+        logo,
+        remark,
+        username,
+        password,
+        qq,
+        &ReqwestQqPortraitFetcher,
+    )
+    .await
+}
 
-    // 注册前查重（应用层）：username / qq 任一已被占用（未软删）则拒绝，
-    // 防公开接口批量注册重复账号；数据库唯一索引作为最终兜底。
+#[allow(clippy::too_many_arguments)]
+pub async fn do_register_qq_with_fetcher(
+    db: &DatabaseConnectionMap,
+    ip: SocketAddr,
+    _access_policy: Option<Vec<AccessPolicyItemEnum>>,
+    _logo: Option<String>,
+    _remark: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    _qq: Option<String>,
+    fetcher: &dyn QqPortraitFetcher,
+) -> Result<CommonResponse<i64>> {
+    // 公开端点限流：每 IP 每小时最多 10 次注册。注册路径含外部请求 +
+    // bcrypt cost-12（~250ms CPU），无限流时是公开的 CPU 放大面，先于
+    // 任何 DB/网络工作拒绝滥用。
+    super::rate_limit::enforce_ip_rate_limit(db, "register_qq", ip, 10, 3600).await?;
+
+    // (1) Java UserUtils.checkRegisterParamEmpty：username 或 password 空白即拒绝
+    let (Some(qq), Some(password)) = (non_blank(username), non_blank(password)) else {
+        return Err(DomainError::Business("请检查注册参数，不允许空qq号或者空密码".into()).into());
+    };
+    // (2) Java UserUtils.checkRegisterQQParam：`[1-9]\d{4,10}`
+    if !is_valid_qq(&qq) {
+        return Err(DomainError::Business("qq号为空或格式不匹配".into()).into());
+    }
+    // 密码最小强度（Rust 独有安全加固，置于 Java 参数/格式校验之后）
+    ensure_password_policy(&password)?;
+
+    let db = &db.pg_conn;
+
+    // (3) 查重（未软删用户）
     let username_taken = sys_user_model::Entity::find_safety()
-        .filter(sys_user_model::Column::Username.eq(&username))
+        .filter(sys_user_model::Column::Username.eq(&qq))
         .count(db)
         .await?
         > 0;
     if username_taken {
-        return Err(DomainError::Business("username exists".into()).into());
-    }
-    let qq_taken = sys_user_model::Entity::find_safety()
-        .filter(sys_user_model::Column::Qq.eq(&qq))
-        .count(db)
-        .await?
-        > 0;
-    if qq_taken {
-        return Err(DomainError::Business("qq exists".into()).into());
+        return Err(DomainError::Business("qq号已被注册，请联系管理员".into()).into());
     }
 
+    // (4) 调用 QQ 头像接口核验 QQ 号并拉取昵称
+    let qq_name = verify_qq_portrait(fetcher, &qq).await?;
+
+    // (5) 落库：username = qq，nickname = qqName，logo = q1.qlogo.cn，
+    // role = MAP_USER；请求中的 logo / remark / accessPolicy 在此接口中忽略。
     let now = Utc::now().naive_utc();
     let am = sys_user_model::ActiveModel {
         version: Set(1),
         id: NotSet,
-        // 审计字段：新增时 create/update 两组全部设置；自助注册/邀请码消费时尚无
-        // 操作者行（新用户 ID 插入前不存在，FK 不接受 0）——记 NULL 表示系统/匿名
         create_time: Set(now),
         update_time: Set(Some(now)),
         creator_id: Set(None),
         updater_id: Set(None),
         del_flag: Set(false),
 
-        username: Set(username),
+        username: Set(qq.clone()),
         password: Set(_utils::bcrypt::generate_storage_password(&password)?),
-        nickname: Set(None),
-        qq: Set(Some(qq)),
+        nickname: Set(Some(qq_name)),
+        qq: Set(Some(qq.clone())),
         phone: Set(None),
-        logo: Set(logo),
-        // 公开接口：不信任客户端传入的角色，固定注册为地图用户
+        logo: Set(Some(format!("https://q1.qlogo.cn/g?b=qq&nk={qq}&s=640"))),
         role_id: Set(SystemUserRole::MapUser),
-        access_policy: Set(access_policy.map(_utils::types::AccessPolicyList)),
-        remark: Set(Some(remark.unwrap_or_default())),
+        access_policy: Set(None),
+        remark: Set(Some(String::new())),
     };
 
     let res = sys_user_model::Entity::insert(am).exec(db).await?;
@@ -158,34 +313,35 @@ pub async fn do_get_info(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
     user_id: i64,
-) -> Result<SysUserVO> {
+) -> Result<SysUserListVo> {
     // 匿名（client_credentials）身份一律拒绝：防止未登录枚举任意用户公开字段
+    //（路由层 `ExtractMapUser` 已按 Java 网关门槛拒绝 VISITOR，这里是纵深防御）
     auth.require_non_anonymous()?;
+    // Java SysUserController.getUserInfo（SysUserController.java:64-65）：非本人
+    // 且角色低于 MAP_MANAGER → 业务错误「权限不足，无法查看其他用户信息」
+    //（HTTP 200 + errorStatus:500，前端不登出）。角色序：数值越小权限越大。
+    if auth.info.id != user_id && (auth.info.role_id as i32) > (SystemUserRole::MapManager as i32) {
+        return Err(DomainError::Business("权限不足，无法查看其他用户信息".into()).into());
+    }
     let db = &db.pg_conn;
     let m = sys_user_model::Entity::find_safety_by_id(user_id)
         .one(db)
         .await?;
-    let m = m.ok_or_else(|| DomainError::Business("User not found".into()))?;
+    // Java SysUserDao.getUserNotNull（SysUserDao.java:53）的文案
+    let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
 
-    // 字段权限：
-    // - Admin：放行全部字段（qq/phone/accessPolicy）；
-    // - 本人：可见自己的 qq/phone，但 accessPolicy 仅 Admin 可见；
-    // - 其他用户（含 MapManager）：只下发公开字段 + 基本字段（nickname/logo/roleId/remark）。
-    let is_self = auth.info.id == user_id;
-    if auth.info.role_id != SystemUserRole::Admin {
-        return Ok(SysUserVO {
-            id: m.id,
-            username: m.username,
-            nickname: m.nickname,
-            qq: if is_self { m.qq } else { None },
-            phone: if is_self { m.phone } else { None },
-            logo: m.logo,
-            role_id: m.role_id,
-            access_policy: Default::default(),
-            remark: m.remark,
-        });
-    }
-    Ok(m.into())
+    // Java 通过校验后返回完整 `SysUserVo`（12 字段，含 version/updaterId/
+    // updateTime/qq/phone/accessPolicy）——控制器层不做字段脱敏。`accessPolicy`
+    // 的「归一成带前缀的名字」是已登记行为，随 AccessPolicyList 序列化保留。
+    let update_time = m.update_time;
+    let updater_id = m.updater_id;
+    let version = m.version;
+    Ok(SysUserListVo {
+        user: m.into(),
+        version,
+        updater_id,
+        update_time: update_time.map(|dt| dt.and_utc().timestamp_millis() as f64),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -204,20 +360,22 @@ pub async fn do_update(
     remark: Option<String>,
     role_id: Option<SystemUserRole>,
 ) -> Result<CommonResponse<bool>> {
-    // 权限校验：仅 Admin 可修改他人资料；普通用户只能改自己。
+    // 权限校验：仅 Admin 可修改他人资料；普通用户只能改自己。Java
+    // SysUserController.updateUser（SysUserController.java:82-83）对越权写
+    // 抛业务异常「权限不足，无法更新其他用户信息」（HTTP 200 + errorStatus
+    // 500）—— 不用真实 403，前端对 403 直接登出。
     let is_admin = auth.info.role_id == SystemUserRole::Admin;
     if !is_admin && auth.info.id != id {
-        return Err(
-            DomainError::Forbidden("Forbidden: only admins can update other users".into()).into(),
-        );
+        return Err(DomainError::Business("权限不足，无法更新其他用户信息".into()).into());
     }
     let m = sys_user_model::Entity::find_safety_by_id(id)
         .one(&db.pg_conn)
         .await?;
-    let m = m.ok_or_else(|| DomainError::Business("User not found".into()))?;
+    // Java `SysUserDao.getUserNotNull`：目标不存在报「用户不存在」（业务错误）
+    let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
     let old_role = m.role_id;
     let mut am: sys_user_model::ActiveModel = m.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
 
     if let Some(ap) = access_policy {
@@ -278,35 +436,48 @@ pub async fn do_update_password(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
     user_id: i64,
-    old_password: String,
-    new_password: String,
+    old_password: Option<String>,
+    new_password: Option<String>,
 ) -> Result<CommonResponse<bool>> {
-    // 密码最小强度：400（客户端输入错误，先于权限/旧密码校验拒绝弱密码）。
-    // ensure_password_policy 返回 Business，这里转写为 BadRequest 以保持
-    // 该端点「弱密码 → 真实 400」的原有契约。
-    ensure_password_policy(&new_password).map_err(|e| DomainError::BadRequest(e.to_string()))?;
-    // 权限校验：仅本人可凭旧密码改密；Admin 例外可改任意用户
-    let is_admin = auth.info.role_id == SystemUserRole::Admin;
-    if !is_admin && auth.info.id != user_id {
-        return Err(DomainError::Forbidden(
-            "Forbidden: only the account owner can update password".into(),
-        )
-        .into());
+    // 权限校验先行：仅本人可凭旧密码改密（Java SysUserController.updatePassword
+    // SysUserController.java:93-94：`!updateVo.getUserId().equals(headerUserId)`
+    // 即抛业务异常「无法更改其他用户的密码！」——没有 Admin 例外，管理员改密
+    // 走 update_password_by_admin）。判定顺序与 Java 一致：先权限，再入参。
+    if auth.info.id != user_id {
+        return Err(DomainError::Business("无法更改其他用户的密码！".into()).into());
     }
+    // Java checkPasswordParamEmpty(updateVo, true)（UserUtils.java:48-54，控制器
+    // SysUserController.java:96-98）：password 或 oldPassword 任一为 null / 空串
+    // → 业务错误「密码不允许为空」（HTTP 200 + errorStatus 500）。请求缺字段
+    //（Jackson → null）与空串同文案；置于用户查询（「用户不存在」）与弱密码
+    // 策略之前。
+    let Some(old_password) = non_empty(old_password) else {
+        return Err(DomainError::Business("密码不允许为空".into()).into());
+    };
+    let Some(new_password) = non_empty(new_password) else {
+        return Err(DomainError::Business("密码不允许为空".into()).into());
+    };
+    // 密码最小强度：按业务错误返回（HTTP 200 + errorStatus 500 + 原因文案）。
+    // 此前这里转写成真实 400，前端 alova 在解析响应体前就按 statusText 抛出，
+    // 用户只看到 "Bad Request"、拿不到「密码至少 N 位」这类具体原因；Java 侧
+    // 没有强度策略，这一条属 Rust 的有意加固，按要求走业务信封而非 4xx。
+    ensure_password_policy(&new_password)?;
     let m = sys_user_model::Entity::find_safety_by_id(user_id)
         .one(&db.pg_conn)
         .await?;
-    let m = m.ok_or_else(|| DomainError::Business("User not found".into()))?;
+    // Java `SysUserDao.getUserNotNull`：「用户不存在」（业务错误）
+    let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
 
-    // 校验旧密码，拒绝错误凭据（400：客户端凭据错误，非服务端故障）
+    // 校验旧密码：Java `SysUserService.updatePassword`（:143-145）抛业务异常
+    // 「密码错误」（HTTP 200 + errorStatus 500），不是真实 400。
     if !_utils::bcrypt::verify_password(old_password, m.password.clone())
         .map_err(|_| anyhow!("Internal server error"))?
     {
-        return Err(DomainError::BadRequest("Old password is incorrect".into()).into());
+        return Err(DomainError::Business("密码错误".into()).into());
     }
 
     let mut am: sys_user_model::ActiveModel = m.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(user_id));
     am.password = Set(_utils::bcrypt::generate_storage_password(&new_password)
         .map_err(|_| anyhow!("Internal server error"))?);
@@ -320,18 +491,26 @@ pub async fn do_update_password(
 pub async fn do_update_password_by_admin(
     db: &DatabaseConnectionMap,
     _auth: AuthInfo,
-    password: String,
+    password: Option<String>,
     user_id: i64,
 ) -> Result<CommonResponse<bool>> {
+    // Java checkPasswordParamEmpty(updateVo, false)（UserUtils.java:48-54，控制器
+    // SysUserController.java:105-107）：password 为 null / 空串 → 业务错误
+    // 「密码不允许为空」，先于用户查询（「用户不存在」）。该通道不校验旧密码
+    //（checkOldPassword=false），与 Java 一致。
+    let Some(password) = non_empty(password) else {
+        return Err(DomainError::Business("密码不允许为空".into()).into());
+    };
     // 密码最小强度：管理员重置同样不得落库弱密码（该通道无旧密码校验，
     // 弱密码会直接成为该账号的唯一凭据）
     ensure_password_policy(&password)?;
     let m = sys_user_model::Entity::find_safety_by_id(user_id)
         .one(&db.pg_conn)
         .await?;
-    let m = m.ok_or_else(|| DomainError::Business("User not found".into()))?;
+    // Java `SysUserDao.getUserNotNull`：「用户不存在」（业务错误）
+    let m = m.ok_or_else(|| DomainError::Business("用户不存在".into()))?;
     let mut am: sys_user_model::ActiveModel = m.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(_auth.info.id));
     am.password = Set(_utils::bcrypt::generate_storage_password(password)?);
     sys_user_model::Entity::update_safety_strict(am, &db.pg_conn).await?;
@@ -358,38 +537,52 @@ pub async fn do_list(
     pagination: Pagination,
     nickname: Option<String>,
     role_ids: Option<Vec<SystemUserRole>>,
-    sort: Option<Vec<UserSort>>,
+    sort: Option<Vec<String>>,
     username: Option<String>,
 ) -> Result<CommonResponse<serde_json::Value>> {
     let db = &db.pg_conn;
 
+    // 对齐 Java `SysUserDao.searchPage`：nickname / username 按 `isNotBlank` 做
+    // 子串模糊匹配（`LIKE '%值%'`，转义 LIKE 通配符）；`roleIds` 为 null 或空列表
+    // （`CollUtil.isNotEmpty`）均不施加过滤。
     let mut query = sys_user_model::Entity::find_safety();
     if let Some(nickname) = nickname
-        && !nickname.is_empty()
+        && !nickname.trim().is_empty()
     {
-        query = query.filter(sys_user_model::Column::Nickname.like(escape_like(&nickname)));
+        query = query
+            .filter(sys_user_model::Column::Nickname.like(format!("%{}%", escape_like(&nickname))));
     }
     if let Some(username) = username
-        && !username.is_empty()
+        && !username.trim().is_empty()
     {
-        query = query.filter(sys_user_model::Column::Username.eq(username));
+        query = query
+            .filter(sys_user_model::Column::Username.like(format!("%{}%", escape_like(&username))));
     }
-    if let Some(rids) = role_ids {
+    if let Some(rids) = role_ids
+        && !rids.is_empty()
+    {
         query = query.filter(sys_user_model::Column::RoleId.is_in(rids));
     }
 
-    // 排序：显式枚举映射（用户列表的 wire 契约是 serde rename，业务层按
-    // 枚举变体匹配——变体重命名会变成编译错误，而非静默忽略排序键）。
+    // 排序（Java SysUserDao.searchPage 的 SortConfig 注册了 id / nickname /
+    // createTime / updateTime 四组，SysUserDao.java:88-91；NULL 视序由数据库
+    // 决定，与 Java 一致）。wire 形态为 "字段+" / "字段-"：`PgsqlUtils
+    // .toSortConfigurations` 对未知键、无 +/- 后缀的串一律忽略（不报错），
+    // 这里同样 continue —— 数字字符串排序（Jackson 强转为文本后查表未命中）
+    // 不再 400。
     if let Some(sorts) = sort {
         use sea_orm::QueryOrder;
         for s in sorts {
-            let (column, desc) = match s {
-                UserSort::CreateTime => (sys_user_model::Column::CreateTime, false),
-                UserSort::CreateTimeReverse => (sys_user_model::Column::CreateTime, true),
-                UserSort::Id => (sys_user_model::Column::Id, false),
-                UserSort::IdReverse => (sys_user_model::Column::Id, true),
-                UserSort::Nickname => (sys_user_model::Column::Nickname, false),
-                UserSort::NicknameReverse => (sys_user_model::Column::Nickname, true),
+            let (column, desc) = match s.as_str() {
+                "createTime+" => (sys_user_model::Column::CreateTime, false),
+                "createTime-" => (sys_user_model::Column::CreateTime, true),
+                "id+" => (sys_user_model::Column::Id, false),
+                "id-" => (sys_user_model::Column::Id, true),
+                "nickname+" => (sys_user_model::Column::Nickname, false),
+                "nickname-" => (sys_user_model::Column::Nickname, true),
+                "updateTime+" => (sys_user_model::Column::UpdateTime, false),
+                "updateTime-" => (sys_user_model::Column::UpdateTime, true),
+                _ => continue,
             };
             query = if desc {
                 query.order_by(column, sea_orm::Order::Desc)
@@ -399,16 +592,31 @@ pub async fn do_list(
         }
     }
 
-    let size = pagination.size.unwrap_or(10).min(200) as u64;
-    let current = pagination.current.unwrap_or(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java SysUserSearchDto：current=0、size=10；MyBatis-Plus `size<0`
+    // 不拼 LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
+    let win: PageWindow = pagination.resolve();
 
     let total = query.clone().count(db).await?;
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = query.limit(win.limit).offset(win.offset).all(db).await?;
 
-    let vos: Vec<SysUserVO> = items.into_iter().map(Into::into).collect();
+    // 记录形态 = Java `SysUserVo` 全字段（含 version / updaterId / updateTime）。
+    // Java `SysUserController.getUserList` 不追加 `users`。
+    let vos: Vec<SysUserListVo> = items
+        .into_iter()
+        .map(|m| {
+            let update_time = m.update_time;
+            let updater_id = m.updater_id;
+            let version = m.version;
+            SysUserListVo {
+                user: m.into(),
+                version,
+                updater_id,
+                update_time: update_time.map(|dt| dt.and_utc().timestamp_millis() as f64),
+            }
+        })
+        .collect();
     Ok(CommonResponse::new(Ok(
-        serde_json::json!({"total": total, "size": size as i64, "record": vos}),
+        serde_json::json!({"total": total, "size": win.size, "record": vos}),
     )))
 }
 
@@ -484,4 +692,105 @@ async fn scan_keys(
         }
     }
     Ok(keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FakeFetcher {
+        result: std::result::Result<QqPortraitResponse, String>,
+    }
+
+    impl QqPortraitFetcher for FakeFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _qq: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = std::result::Result<QqPortraitResponse, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let res = self.result.clone();
+            Box::pin(async move { res })
+        }
+    }
+
+    #[test]
+    fn qq_format_accepts_ascii_5_to_11_digits_without_leading_zero() {
+        assert!(is_valid_qq("10000"));
+        assert!(is_valid_qq("123456789"));
+        assert!(is_valid_qq("99999999999"));
+        assert!(!is_valid_qq("01234"));
+        assert!(!is_valid_qq("1234"));
+        assert!(!is_valid_qq("123456789012"));
+        assert!(!is_valid_qq("abcde"));
+        // 非 ASCII 数字（全角/阿拉伯-印地数字）必须拒绝
+        assert!(!is_valid_qq("１２３４５"));
+        assert!(!is_valid_qq("١٢٣٤٥"));
+    }
+
+    #[tokio::test]
+    async fn verify_qq_portrait_parses_gbk_success_payload() {
+        let payload = r#"portraitCallBack({"123456789":["https://qzapp.qlogo.cn/qzapp/123456789/100",0,-1,0,0,0,"昵称",0]})"#;
+        let (gbk_bytes, _, _) = encoding_rs::GBK.encode(payload);
+        let fetcher = FakeFetcher {
+            result: Ok(QqPortraitResponse {
+                status: 200,
+                body_bytes: gbk_bytes.into_owned(),
+            }),
+        };
+        let nick = verify_qq_portrait(&fetcher, "123456789").await.unwrap();
+        assert_eq!(nick, "昵称");
+    }
+
+    #[tokio::test]
+    async fn verify_qq_portrait_rejects_need_login_body() {
+        let payload =
+            "_Callback(\n{\"error\":{\n\"type\":\"need login\",\n\"msg\":\"请先登录\"\n}}\n);";
+        let (gbk_bytes, _, _) = encoding_rs::GBK.encode(payload);
+        let fetcher = FakeFetcher {
+            result: Ok(QqPortraitResponse {
+                status: 200,
+                body_bytes: gbk_bytes.into_owned(),
+            }),
+        };
+        let err = verify_qq_portrait(&fetcher, "123456789").await.unwrap_err();
+        assert_eq!(err.to_string(), ERR_QQ_SERVER_UNREACHABLE);
+    }
+
+    #[tokio::test]
+    async fn verify_qq_portrait_rejects_non_200_status() {
+        let fetcher = FakeFetcher {
+            result: Ok(QqPortraitResponse {
+                status: 503,
+                body_bytes: b"portraitCallBack({})".to_vec(),
+            }),
+        };
+        let err = verify_qq_portrait(&fetcher, "123456789").await.unwrap_err();
+        assert_eq!(err.to_string(), ERR_QQ_SERVER_UNREACHABLE);
+    }
+
+    #[tokio::test]
+    async fn verify_qq_portrait_rejects_network_error() {
+        let fetcher = FakeFetcher {
+            result: Err("connection timed out".into()),
+        };
+        let err = verify_qq_portrait(&fetcher, "123456789").await.unwrap_err();
+        assert_eq!(err.to_string(), ERR_QQ_SERVER_UNREACHABLE);
+    }
+
+    #[tokio::test]
+    async fn verify_qq_portrait_rejects_unparsable_callback_body() {
+        let fetcher = FakeFetcher {
+            result: Ok(QqPortraitResponse {
+                status: 200,
+                body_bytes: b"portraitCallBack({not-json})".to_vec(),
+            }),
+        };
+        let err = verify_qq_portrait(&fetcher, "123456789").await.unwrap_err();
+        assert_eq!(err.to_string(), ERR_QQ_INVALID_NUMBER);
+    }
 }

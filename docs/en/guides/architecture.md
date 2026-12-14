@@ -13,14 +13,16 @@ re-exported under a `_`-prefixed alias so call sites stay readable.
 packages/
   utils/      ── shared utilities, DTO/VO types, SafeEntityTrait, jwt, bcrypt
   database/   ── sea-orm entities; depends on utils
+  migration/  ── sea-orm database migrations (_migration); depends on database
   functions/  ── business logic; depends on database + utils
-  router/     ── axum routes & middlewares, the _router binary; depends on all
+  router/     ── axum routes & middlewares, the _router binary; depends on all runtime layers
 ```
 
 | Crate | Role | Key contents |
 | --- | --- | --- |
 | `utils` (`_utils`) | Foundation. No knowledge of HTTP or business rules. | `db_operations::SafeEntityTrait` + `impl_safe_operation!` macro, `jwt::AuthInfo`, `bcrypt`, DTO/VO types under `src/models/` and `src/types/`. |
 | `database` (`_database`) | Persistence. Holds the single `DB_CONN` global. | sea-orm entities grouped by domain (`models/{area,icon,item,marker,common,system}/`), `init_db_conn()` builds the `DatabaseConnectionMap { pg_conn, redis_conn, minio_conn }`. |
+| `migration` (`_migration`) | Schema migrations. Standalone CLI/lib depending on `database`. | `sea-orm-migration` baseline and incremental schema migrations (`cargo run -p _migration -- up`). |
 | `functions` (`_functions`) | Business logic. Pure async functions, no HTTP types. | `functions/api/<domain>.rs` (one file per content domain), `functions/system/{oauth,user}.rs`. |
 | `router` (`_router`) | HTTP edge. The only crate that imports `axum`. | `routes/api/<domain>/` (one module per verb), `routes/system/`, `middlewares/{admin,auth,ip,role,user_agent}_extrator.rs`, `main.rs`. |
 
@@ -94,7 +96,8 @@ result into a business `DomainError`, which is what update handlers use.
 Deletes-by-id stay tolerant: zero rows just means "already gone".
 
 1. `delete_safety` flips `del_flag` to `true` (an `UPDATE`, not a `DELETE`).
-`update_safety` never writes `del_flag` (a full-row ActiveModel must not
+
+`update_safety` never writes `del_flag` (a full-row `ActiveModel` must not
 resurrect records as a side effect), so soft delete always goes through
 `delete_safety` and re-creating a removed association goes through
 `restore_safety` — the inverse transition (`del_flag = false`, no version
@@ -127,6 +130,31 @@ for future BinaryMD5 archive storage (currently the `*_doc` endpoints
 generate GZIP-compressed blobs on-the-fly from PostgreSQL rather than
 reading from MinIO).
 
-The default local endpoints are `localhost:5432` (Postgres), `localhost:6379`
-(Redis), and `http://localhost:9000` (MinIO) — see `dev.compose.yml` for the
-matching docker-compose stack.
+The default local endpoints are `127.0.0.1:5432` (Postgres) and
+`127.0.0.1:6379` (Redis; the archive result cache always uses Redis
+database `1`, hard-coded — see `packages/database/src/lib.rs`); MinIO
+defaults to `http://localhost:9000` — see
+`dev.compose.yml` for the matching docker-compose stack.
+
+## Configuration switches
+
+Boolean environment switches are parsed by one truth table
+(`packages/utils/src/env_flags.rs`). A switch that is off by default
+(`REDIS_REQUIRED`, `SKIP_ACCESS_POLICY`, `JWT_ACCEPT_HS256`,
+`TRUST_PROXY_HEADERS`) turns on only for `1` / `true` / `yes` / `on`, trimmed
+and case-insensitive; the switch that is on by default (`WS_AUTH_REQUIRED`)
+turns off only for `0` / `false` / `no` / `off`. Any other spelling keeps the
+default, so `REDIS_REQUIRED=TRUE` cannot silently stay off and
+`TRUST_PROXY_HEADERS=false` cannot silently trust spoofable headers.
+
+With `TRUST_PROXY_HEADERS` on, the client address is read from `X-Real-IP`
+and then `X-Forwarded-For`; a value that is not an IP address is ignored and
+the next candidate is tried, falling back to the connection address.
+
+Image URL rewriting (`ICON_PROXY_BASE`) lives in
+`functions/src/functions/api/mod.rs`. It is applied when a response is built
+— icon list / single VOs, the `icon_doc` and `tag_doc` archives, the tag
+single / list VOs and the uploaded `fileUrl` — never to stored values, and
+it is idempotent: an address that already goes through `/cdn/img-proxy` is
+unwrapped to its source first, so resubmitting a proxied address cannot
+nest a second layer.

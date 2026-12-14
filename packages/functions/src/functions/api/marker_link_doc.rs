@@ -11,6 +11,7 @@
 //! scan.
 
 use anyhow::Result;
+use sea_orm::QueryOrder;
 
 use _database::{DatabaseConnectionMap, models::marker::marker_linkage as ml_model};
 use _utils::{
@@ -64,7 +65,12 @@ async fn linkage_result(
 ) -> Result<ResultEntry> {
     let entries = get_result_cached(db, key.to_string(), async {
         let db = &db.pg_conn;
-        let linkages = ml_model::Entity::find_safety().all(db).await?;
+        // 主键升序：无 ORDER BY 时行序取决于物理布局，同一份数据在不同进程 /
+        // VACUUM 之后可能不同，blob 的 MD5 会无故漂移。
+        let linkages = ml_model::Entity::find_safety()
+            .order_by_asc(ml_model::Column::Id)
+            .all(db)
+            .await?;
         // 读侧变换（Java getAllMarkerLinkage）：reverse + 路径坐标回填。
         // blob 内字段为 camelCase `MarkerLinkageVo` 命名（Java wire contract），
         // 前端解压后直接按 Record<string, MarkerLinkageVo[]> / GraphVo 消费。

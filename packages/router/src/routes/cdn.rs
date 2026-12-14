@@ -29,6 +29,16 @@ fn url_host(url: &str) -> Option<String> {
     Some(host.to_ascii_lowercase())
 }
 
+/// `u=` 图片代理的 host 白名单（小写、无端口）。functions 层图片地址改写的
+/// 触发 host（`IMAGE_PROXY_TRIGGER_HOST`）必须在其中——改写结果只经由
+/// 本代理取图，见文件末尾的单测。
+const IMG_PROXY_ALLOWED_HOSTS: [&str; 4] = [
+    "ddns.minemc.top",
+    "assets.yuanshen.site",
+    "tiles.yuanshen.site",
+    "v3.yuanshen.site",
+];
+
 /// 本地 dadian 配置文件路径（`CDN_DADIAN_CONFIG`，可选）。
 /// 指向一个预生成的 bz2 压缩配置；未设置时 `/cdn/dadian-preview.json.bz2`
 /// 降级为内置的空配置（开发期行为）。
@@ -45,16 +55,9 @@ pub(super) fn cdn_proxy() -> axum::Router {
     use axum::response::{IntoResponse, Response};
     use std::time::Duration;
 
-    // Whitelist for the `u=` image proxy. The initial URL AND every redirect
-    // hop must stay on this list (or the configured CDN upstream host) —
-    // otherwise a 30x from a whitelisted host could drag the proxy into
-    // internal addresses (redirect-based SSRF).
-    const IMG_PROXY_ALLOWED_HOSTS: [&str; 4] = [
-        "ddns.minemc.top",
-        "assets.yuanshen.site",
-        "tiles.yuanshen.site",
-        "v3.yuanshen.site",
-    ];
+    // 白名单：初始 URL 与每一跳重定向的 host 都必须留在名单内（或是
+    // CDN_UPSTREAM 配置的 host）——否则白名单站的 30x 可能把代理带进内网
+    // 地址（重定向型 SSRF）。
 
     // 上游挂起时不能无限等待：连接 5s、整体 15s 超时。
     let client = std::sync::Arc::new(
@@ -241,4 +244,20 @@ fn bz2_bump(data: &[u8]) -> Vec<u8> {
     let mut writer = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
     writer.write_all(data).ok();
     writer.finish().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IMG_PROXY_ALLOWED_HOSTS;
+
+    /// 图片地址改写的触发 host 必须在 img-proxy 白名单内：functions 层把含
+    /// 该 host 的地址改写为 `/cdn/img-proxy?u=`，这里不放行的话改写结果
+    /// 一律 403。两处各自修改时由本用例报出漂移。
+    #[test]
+    fn image_proxy_trigger_host_is_whitelisted() {
+        assert!(
+            IMG_PROXY_ALLOWED_HOSTS.contains(&_functions::functions::api::IMAGE_PROXY_TRIGGER_HOST),
+            "the rewrite trigger host must be reachable through the image proxy"
+        );
+    }
 }

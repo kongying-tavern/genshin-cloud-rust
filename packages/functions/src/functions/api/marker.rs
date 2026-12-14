@@ -3,14 +3,14 @@ use chrono::Utc;
 
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    QuerySelect, TransactionTrait,
+    QueryOrder, QuerySelect, TransactionTrait,
     prelude::*,
 };
 
 use std::collections::HashSet;
 
 use _database::{
-    DatabaseConnectionMap, models::item::item as item_model,
+    DatabaseConnectionMap, models::area::area as area_model, models::item::item as item_model,
     models::item::item_type_link as itl_model, models::marker::marker as marker_model,
     models::marker::marker_item_link as mil_model, models::marker::marker_linkage as linkage_model,
 };
@@ -29,10 +29,55 @@ use _utils::{
     },
 };
 
-/// 批量读取点位物品关联（`marker_item_link` + item 的 `icon_tag`），
+/// Java `updateMarker` 的乐观锁冲突文案（`saveMarker` 影响行数 ≠ 1）。
+/// 点位 id 缺省 / 点位不存在在 Java 里是 NPE 500，本实现也归到这条文案。
+const MARKER_STALE_MESSAGE: &str = "该点位已更新，请重新提交";
+
+/// 新增点位坐标校验：必须携带且为「x,y」两个数字（各自可带空白、允许负数 /
+/// 小数 / 科学计数），非有限值（NaN / inf）同样拒绝。
+///
+/// 依据：库列 `marker.position` 为 NOT NULL 无默认值，Java 侧不带坐标的新增
+/// 会在 `createMarker` 的 insert 处违反约束（HTTP 500 且事务回滚，不落任何
+/// 行）；空请求体则更早死在 `itemList` 的 NPE 上。两种情况 Java 都不会建出
+/// 点位——Rust 显式拒绝同样不落库，并把崩溃形态归为业务文案。
+fn validate_add_position(position: Option<&str>) -> Result<String> {
+    let Some(raw) = position else {
+        return Err(DomainError::Business("点位坐标不能为空".into()).into());
+    };
+    let well_formed = raw.split(',').count() == 2
+        && raw.split(',').all(|part| {
+            part.trim()
+                .parse::<f64>()
+                .map(|v| v.is_finite())
+                .unwrap_or(false)
+        });
+    if well_formed {
+        Ok(raw.to_string())
+    } else {
+        Err(DomainError::Business("点位坐标格式不正确".into()).into())
+    }
+}
+
+/// 批量读取点位物品关联（`marker_item_link` + item 的 `icon_id`），
 /// 返回 marker_id → itemList。避免逐点查询的 N+1。
-pub(crate) async fn marker_item_map(
-    db: &sea_orm::DatabaseConnection,
+///
+/// **每个点位的 itemList 按关联行主键 `id` 升序**（即插入顺序）。这不完全
+/// 等同 Java，但是有意的取舍：
+///
+/// - Java 有两个不同的 itemList 生产路径。`refreshMarkerBinaryList` 走
+///   `getMarkerVoGroups`，那里显式 `.sorted(comparingLong(itemId))`；
+///   而 `list_markers` / `list_byid` 走 `MarkerDaoImpl.listMarkerById`，
+///   **没有任何排序**，`generateMarkerItemInfo` 用
+///   `parallelStream().compute(...)` 往 `ConcurrentHashMap` 里累积，顺序由线程
+///   调度决定。实测同一份数据 Java 对 marker 120 返回 `[2509, 119]`，而库内
+///   按 id 是 `[119, 2509]` —— 反序，且不受控。
+/// - 因此「对齐 Java 的 list_markers itemList 顺序」在 Java 侧不是可判定的
+///   目标。Rust 选一个确定顺序（关联行 id 升序）保证自身字节可复现；同时
+///   它也是 PG 无 ORDER BY 时的物理返回顺序，最接近 Java 实际看到的序列。
+/// - 前端 `ArchiveSelector` 取 `itemList[0].itemId` 推断存档缩略图地区，
+///   这个取值在 Java 侧本来就不稳定，属于基线自身的缺陷，不在本仓库修复范围。
+pub(crate) async fn marker_item_map<C: sea_orm::ConnectionTrait>(
+    db: &C,
     marker_ids: &[i64],
 ) -> Result<std::collections::HashMap<i64, Vec<MarkerItemLinkVo>>> {
     let mut map: std::collections::HashMap<i64, Vec<MarkerItemLinkVo>> =
@@ -45,11 +90,17 @@ pub(crate) async fn marker_item_map(
         links.extend(
             mil_model::Entity::find_safety()
                 .filter(mil_model::Column::MarkerId.is_in(chunk))
+                // 关联行主键升序 = 插入顺序 = PG 无 ORDER BY 时的物理返回顺序。
+                .order_by_asc(mil_model::Column::Id)
                 .all(db)
                 .await?,
         );
     }
-    let item_ids: Vec<i64> = links.iter().map(|l| l.item_id).collect();
+    // 同一物品被多个点位引用时只查一次：去重 + 升序，`IN` 参数与返回行序
+    // 都确定（结果只按 id 取用，行序不影响输出）。
+    let mut item_ids: Vec<i64> = links.iter().map(|l| l.item_id).collect();
+    item_ids.sort_unstable();
+    item_ids.dedup();
     let mut item_icon_ids: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
     if !item_ids.is_empty() {
         for chunk in item_ids.chunks(1000) {
@@ -62,23 +113,23 @@ pub(crate) async fn marker_item_map(
             }
         }
     }
-    let icon_tag_map = super::icon::icon_tag_map(db).await?;
     for l in links {
         let icon_id = item_icon_ids.get(&l.item_id).copied().unwrap_or(0);
         map.entry(l.marker_id).or_default().push(MarkerItemLinkVo {
             item_id: l.item_id,
             count: l.count,
             icon_id,
-            icon_tag: Some(icon_tag_map.get(&icon_id).cloned().unwrap_or_default()),
         });
     }
+    // 每个 marker 的多条 link 一定落在同一个 chunk 内（chunk 以 marker_id
+    // 为切分单位），因此上面的 `ORDER BY id` 已足够定序，无需二次排序。
     Ok(map)
 }
 
 /// 批量读取点位归属的连线组（`marker_linkage` 的 from_id/to_id），
 /// 返回 marker_id → group_id（同一 marker 命中多组时取第一条）。避免逐点查询的 N+1。
-pub(crate) async fn marker_linkage_map(
-    db: &sea_orm::DatabaseConnection,
+pub(crate) async fn marker_linkage_map<C: sea_orm::ConnectionTrait>(
+    db: &C,
     marker_ids: &[i64],
 ) -> Result<std::collections::HashMap<i64, String>> {
     let mut map: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
@@ -94,6 +145,8 @@ pub(crate) async fn marker_linkage_map(
                         .add(linkage_model::Column::FromId.is_in(chunk))
                         .add(linkage_model::Column::ToId.is_in(chunk)),
                 )
+                // 「命中多组时取第一条」依赖确定的行序：按主键升序。
+                .order_by_asc(linkage_model::Column::Id)
                 .all(db)
                 .await?,
         );
@@ -122,7 +175,6 @@ fn model_to_vo(
             .map(|dt| dt.and_utc().timestamp_millis() as f64),
         creator_id: it.creator_id,
         updater_id: it.updater_id,
-        del_flag: it.del_flag,
         marker_stamp: it.marker_stamp,
         marker_title: it.marker_title,
         position: it.position,
@@ -293,10 +345,15 @@ pub async fn do_tweak(
     let pg = &db.pg_conn;
 
     let mut touched_ids: Vec<i64> = Vec::new();
+    // Java 的单个 `TweakVo.markerIds` 批次是一个 `@Transactional`：批里任一 marker
+    // 被拒（可见性 / 越权设置内容等级 / 乐观锁 / 外键）时整批回滚，不留「前几个
+    // 点位已改、history 已写」的中间态。多个 `TweakVo` 之间仍是各自独立的事务
+    // （Java `tweakMultiMarkers` 逐个调用 `tweakMarkers`）。
     for payload in payloads {
+        let txn = pg.begin().await?;
         for marker_id in payload.marker_ids.iter() {
             let m = marker_model::Entity::find_safety_by_id(*marker_id)
-                .one(pg)
+                .one(&txn)
                 .await?;
             if m.is_none() {
                 // 跳过缺失的标记
@@ -312,11 +369,11 @@ pub async fn do_tweak(
             // 历史（Java tweakMarkers.saveHistory(TWEAK)）：记录**改写前**原值。
             {
                 let ids = [*marker_id];
-                let items_before = marker_item_map(pg, &ids).await?;
-                let linkage_before = marker_linkage_map(pg, &ids).await?;
+                let items_before = marker_item_map(&txn, &ids).await?;
+                let linkage_before = marker_linkage_map(&txn, &ids).await?;
                 let content = marker_history_content(&m, &items_before, Some(&linkage_before));
                 super::history::record(
-                    pg,
+                    &txn,
                     _utils::types::HistoryOperationType::Position,
                     _utils::types::HistoryEditType::Tweak,
                     *marker_id,
@@ -429,17 +486,18 @@ pub async fn do_tweak(
                     },
                     MarkerTweakConfigPropEnum::ItemList => {
                         for tweak in tweaks {
-                            tweak_item_list(pg, auth.info.id, *marker_id, tweak).await?;
+                            tweak_item_list(&txn, auth.info.id, *marker_id, tweak).await?;
                         }
                     },
                 }
             }
 
-            // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+            // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(auth.info.id));
-            marker_model::Entity::update_safety_strict(am, pg).await?;
+            marker_model::Entity::update_safety_strict(am, &txn).await?;
             touched_ids.push(*marker_id);
         }
+        txn.commit().await?;
     }
     // 返回被修改 marker 的 VO 列表
     if touched_ids.is_empty() {
@@ -513,8 +571,8 @@ fn parse_item_entries(item_list: &[Option<serde_json::Value>]) -> Vec<(i64, i32)
 /// InsertIfAbsent / InsertOrUpdate / Merge / Update（追加或更新 count）、
 /// Replace（整表替换）、RemoveLeft / RemoveRight（移除列出的关联）、
 /// TrimLeft / TrimRight（只保留列出的关联）。
-async fn tweak_item_list(
-    db: &sea_orm::DatabaseConnection,
+async fn tweak_item_list<C: sea_orm::ConnectionTrait + Send + Sync>(
+    db: &C,
     operator_id: i64,
     marker_id: i64,
     tweak: &_utils::models::marker::MarkerTweakConfig,
@@ -554,7 +612,11 @@ async fn tweak_item_list(
                 insert_item_link(db, operator_id, marker_id, item_id, count).await?;
             }
         },
-        MarkerTweakConfigTypeEnum::RemoveLeft | MarkerTweakConfigTypeEnum::RemoveRight => {
+        // 删除列出的条目：itemList 侧的 removeItem（Java `applyRemoveItemListItem`）
+        // 与文本侧的 RemoveLeft/RemoveRight 同语义——本请求列出的 item 一律软删。
+        MarkerTweakConfigTypeEnum::RemoveItem
+        | MarkerTweakConfigTypeEnum::RemoveLeft
+        | MarkerTweakConfigTypeEnum::RemoveRight => {
             for (item_id, _count) in entries {
                 if let Some(mut link) = existing_map.remove(&item_id) {
                     // 审计字段：软删也是修改，设置 update 组（Model 原值随 into() 落库）
@@ -574,8 +636,11 @@ async fn tweak_item_list(
                 }
             }
         },
-        // Trim：只保留 item_list 中列出的关联（其余软删）。
-        MarkerTweakConfigTypeEnum::TrimLeft | MarkerTweakConfigTypeEnum::TrimRight => {
+        // 只保留列出的条目：itemList 侧的 preserveItem（Java `applyPreserveItemListItem`）
+        // 与文本侧的 TrimLeft/TrimRight 同语义——不在列表里的关联一律软删。
+        MarkerTweakConfigTypeEnum::PreserveItem
+        | MarkerTweakConfigTypeEnum::TrimLeft
+        | MarkerTweakConfigTypeEnum::TrimRight => {
             let keep: HashSet<i64> = entries.iter().map(|(id, _)| *id).collect();
             for (item_id, link) in existing_map.iter() {
                 if !keep.contains(item_id) {
@@ -643,7 +708,8 @@ async fn insert_item_link<C: sea_orm::ConnectionTrait>(
     Ok(())
 }
 
-/// Java createMarker 的 itemList 去重（Collectors.toMap：同 itemId 保留最后一次）。
+/// itemList 按 itemId 去重，同 itemId 保留最后一次、保持首次出现的位置。
+/// Java 的两参 `Collectors.toMap` 遇重复直接抛异常（500）；这里有意更宽容。
 fn dedup_item_entries(entries: Vec<(i64, i32)>) -> Vec<(i64, i32)> {
     let mut order: Vec<i64> = Vec::new();
     let mut map: std::collections::HashMap<i64, i32> = std::collections::HashMap::new();
@@ -657,7 +723,8 @@ fn dedup_item_entries(entries: Vec<(i64, i32)>) -> Vec<(i64, i32)> {
 }
 
 /// Java `JsonUtils.merge`：新数据中为 null 的键从旧数据删除，其余替换；
-/// 新数据整体缺省（None）时保持旧数据不变。
+/// 新数据整体缺省（None）时返回 None（落库为 NULL——Java 对 null 的 extra
+/// 同样整体清空，只是存成 `{}`）。
 fn merge_extra(
     old: Option<serde_json::Value>,
     new: Option<&std::collections::HashMap<String, Option<serde_json::Value>>>,
@@ -719,8 +786,12 @@ pub async fn do_add_single(
     payload: MarkerAddRequest,
 ) -> Result<CommonResponse<i64>> {
     auth.require_non_anonymous()?;
-    // 写路径可见性对称：不可自造可见集合之外的点位（如 MapPunctate 不可
-    // 创建 flag=2 的 Beta 点位）。hidden_flag 为必填 HiddenFlag（无 serde 默认）
+    // 入参校验先于任何查询：坐标缺失 / 非法的新增直接拒绝，不落任何行
+    // （Java 同请求因 `marker.position` NOT NULL 约束失败回滚，同样建不出点位）。
+    let position = validate_add_position(payload.position.as_deref())?;
+    // 写路径可见性对称：不可自造可见集合之外的点位（如 MapPunctuate 不可
+    // 创建 flag=2 的 Beta 点位）。hiddenFlag 缺省 / null 时按 Java 语义落
+    // 默认等级 Visible(0)。
     let allowed_flags = _utils::types::allowed_hidden_flags(auth.info.role_id);
     if !allowed_flags.contains(&(payload.hidden_flag as i32)) {
         return Err(DomainError::Business("无权创建该内容等级的点位".into()).into());
@@ -741,11 +812,12 @@ pub async fn do_add_single(
         // 保留字段：业务默认空字符串（仅兼容历史数据读取）
         marker_stamp: Set(Some(String::new())),
         marker_title: Set(Some(payload.marker_title)),
-        position: Set(payload.position),
+        position: Set(position),
         content: Set(payload.content.or(Some(String::new()))),
         picture: Set(payload.picture),
-        // Java createMarker：markerCreatorId 取请求值（BeanUtils 直接拷贝）
-        marker_creator_id: Set(payload.marker_creator_id),
+        // Java createMarker（2026-08-13 修复后）：markerCreatorId 恒为当前
+        // 登录用户，请求体携带的值被忽略（匿名令牌已被上方守卫拒绝）。
+        marker_creator_id: Set(auth.info.id),
         picture_creator_id: Set(payload.picture_creator_id),
         video_path: Set(payload.video_path),
         refresh_time: Set(payload.refresh_time.unwrap_or(0)),
@@ -755,15 +827,22 @@ pub async fn do_add_single(
             .map(|m| serde_json::to_value(m).unwrap_or(serde_json::json!({})))),
     };
 
-    let res = active.insert(pg).await?;
+    // Java `createMarker` 是 `@Transactional`：点位行与 item_list 关联一起落库或
+    // 一起回滚——itemId 不存在时不能留下一个没有任何关联的孤儿点位。
+    let txn = pg.begin().await?;
+    let res = active.insert(&txn).await?;
     // item_list 落库（parse_item_entries 支持裸数字 / {id|itemId, count}）；
-    // Java createMarker 按 itemId 去重（重复提交取最后一次）
+    // 同一 itemId 重复提交时取最后一次——Java 的两参 Collectors.toMap 遇到
+    // 重复会抛 IllegalStateException（500），这里有意更宽容。
     for (item_id, count) in dedup_item_entries(parse_item_entries(&payload.item_list)) {
-        insert_item_link(pg, auth.info.id, res.id, item_id, count).await?;
+        insert_item_link(&txn, auth.info.id, res.id, item_id, count).await?;
     }
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     // 直接返回裸 id，前端期望 data 为 number
     super::super::ws::ws_broadcast("MarkerAdded", serde_json::json!(res.id));
+    // 对齐 Java `MarkerController.createMarker`：仅清 item + marker 缓存，
+    // 不触发 `MarkerLinkageBinaryPurged`（新建点位尚未产生关联）。
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
         serde_json::Value::Null,
@@ -771,11 +850,6 @@ pub async fn do_add_single(
     );
     super::super::ws::ws_broadcast_debounced(
         "MarkerBinaryPurged",
-        serde_json::Value::Null,
-        super::super::ws::PURGE_DEBOUNCE_WINDOW,
-    );
-    super::super::ws::ws_broadcast_debounced(
-        "MarkerLinkageBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -790,33 +864,48 @@ pub async fn do_update_single(
     auth.require_non_anonymous()?;
     let pg = &db.pg_conn;
 
-    let m = marker_model::Entity::find_safety_by_id(payload.id)
-        .one(pg)
-        .await?;
+    // Java：id 缺省 / 点位不存在时 buildMarkerDto 得到 null，随后 NPE（HTTP
+    // 500）；本实现不复制该崩溃，统一走乐观锁分支的同文案报错。
+    let Some(id) = payload.id else {
+        return Err(DomainError::Business(MARKER_STALE_MESSAGE.into()).into());
+    };
+    let m = marker_model::Entity::find_safety_by_id(id).one(pg).await?;
     let Some(m) = m else {
-        // Java：实体不存在时 updateById 影响行数为 0，经乐观锁分支同文案报错
-        return Err(DomainError::Business("该点位已更新，请重新提交".into()).into());
+        return Err(DomainError::Business(MARKER_STALE_MESSAGE.into()).into());
     };
     // 写路径可见性对称：不可见点位不可改写，也不可借更新把点位改成可见
-    // 集合之外的等级（改写与新建同一套 hidden_flag 门槛）
+    // 集合之外的等级（改写与新建同一套 hidden_flag 门槛）。请求未携带
+    // hiddenFlag（Java 跳过 null 字段）时只校验点位自身的可见性。
     let allowed_flags = _utils::types::allowed_hidden_flags(auth.info.role_id);
     if !allowed_flags.contains(&(m.hidden_flag as i32))
-        || !allowed_flags.contains(&(payload.hidden_flag as i32))
+        || payload
+            .hidden_flag
+            .is_some_and(|flag| !allowed_flags.contains(&(flag as i32)))
     {
         return Err(DomainError::Business("无权操作该点位".into()).into());
     }
     let old_extra = m.extra.clone();
     let old_version = m.version;
+    // 乐观锁（Java @Version）：携带版本时先比对当前库内版本，冲突同文案报错；
+    // update_safety_strict 的 version 条件更新兜底并发窗口。
+    if let Some(v) = payload.version
+        && v != old_version
+    {
+        return Err(DomainError::Business(MARKER_STALE_MESSAGE.into()).into());
+    }
+    // Java updateMarker 带 @Transactional：history 行、点位行与物品关联要么
+    // 一起提交，要么都不落库——被乐观锁拒绝的更新不会留下孤儿 history。
+    let txn = pg.begin().await?;
     // 历史（Java updateMarker.saveHistory）：记录**变更前**状态。
     {
-        let items_before = marker_item_map(pg, std::slice::from_ref(&payload.id)).await?;
-        let linkage_before = marker_linkage_map(pg, std::slice::from_ref(&payload.id)).await?;
+        let items_before = marker_item_map(&txn, std::slice::from_ref(&id)).await?;
+        let linkage_before = marker_linkage_map(&txn, std::slice::from_ref(&id)).await?;
         let content = marker_history_content(&m, &items_before, Some(&linkage_before));
         super::history::record(
-            pg,
+            &txn,
             _utils::types::HistoryOperationType::Position,
             _utils::types::HistoryEditType::Modified,
-            payload.id,
+            id,
             content,
             Some(auth.info.id),
         )
@@ -827,21 +916,30 @@ pub async fn do_update_single(
     if let Some(content) = payload.content {
         am.content = Set(Some(content));
     }
-    // Java JsonUtils.merge：新数据中为 null 的键从旧数据删除，其余替换
+    // Java JsonUtils.merge：新数据中为 null 的键从旧数据删除，其余替换；新数据
+    // 整体缺省时写 NULL（Java 对 null 的 extra 同样整体清空）。
     am.extra = Set(merge_extra(old_extra, payload.extra.as_ref()));
-    // 乐观锁（Java @Version）：携带版本时先比对当前库内版本，冲突同文案报错；
-    // update_safety 的 version 条件更新兜底并发窗口。
     if let Some(v) = payload.version {
-        if v != old_version {
-            return Err(DomainError::Business("该点位已更新，请重新提交".into()).into());
-        }
         am.version = Set(v);
     }
-    am.marker_title = Set(Some(payload.marker_title));
-    am.picture = Set(payload.picture);
-    am.picture_creator_id = Set(payload.picture_creator_id);
-    am.position = Set(payload.position);
-    am.hidden_flag = Set(payload.hidden_flag);
+    // Java `update(entity, wrapper)` 跳过 null 字段：请求里缺省 / null 的
+    // markerTitle / position / hiddenFlag / picture / pictureCreatorId 保持
+    // 库中原值。
+    if let Some(marker_title) = payload.marker_title {
+        am.marker_title = Set(Some(marker_title));
+    }
+    if let Some(position) = payload.position {
+        am.position = Set(position);
+    }
+    if let Some(hidden_flag) = payload.hidden_flag {
+        am.hidden_flag = Set(hidden_flag);
+    }
+    if let Some(picture) = payload.picture {
+        am.picture = Set(Some(picture));
+    }
+    if let Some(picture_creator_id) = payload.picture_creator_id {
+        am.picture_creator_id = Set(Some(picture_creator_id));
+    }
     if let Some(refresh_time) = payload.refresh_time {
         am.refresh_time = Set(refresh_time);
     }
@@ -849,32 +947,35 @@ pub async fn do_update_single(
         am.video_path = Set(Some(video_path));
     }
 
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
-    marker_model::Entity::update_safety_strict(am, pg).await?;
+    marker_model::Entity::update_safety_strict(am, &txn).await?;
 
-    // item_list 全量替换（先删后插）：编辑表单始终携带完整 itemList，
-    // 空列表视为清空全部关联。删除+插入包事务，失败整体回滚，
-    // 避免留下半更新状态（点位已改、关联已丢）。
-    let txn = pg.begin().await?;
-    let existing = mil_model::Entity::find_safety()
-        .filter(mil_model::Column::MarkerId.eq(payload.id))
-        .all(&txn)
-        .await?;
-    for mut link in existing {
-        // 审计字段：软删也是修改，设置 update 组（Model 原值随 into() 落库）
-        link.updater_id = Some(auth.info.id);
-        mil_model::Entity::delete_safety(link.into())?
-            .exec(&txn)
+    // item_list 全量替换（先删后插）：请求体显式提交了 itemList 才动关联——
+    // 编辑表单始终携带完整列表，空列表视为清空全部关联；缺省 / null 保持
+    // 现有关联不动（Java saveMarkers 对 null 的 itemList 不做删除，否则一份
+    // 不带 itemList 的局部更新会悄悄抹掉点位的全部物品）。与点位行同事务，
+    // 失败整体回滚，避免留下半更新状态（点位已改、关联已丢）。
+    if let Some(item_list) = payload.item_list {
+        let existing = mil_model::Entity::find_safety()
+            .filter(mil_model::Column::MarkerId.eq(id))
+            .all(&txn)
             .await?;
-    }
-    for (item_id, count) in dedup_item_entries(parse_item_entries(&payload.item_list)) {
-        insert_item_link(&txn, auth.info.id, payload.id, item_id, count).await?;
+        for mut link in existing {
+            // 审计字段：软删也是修改，设置 update 组（Model 原值随 into() 落库）
+            link.updater_id = Some(auth.info.id);
+            mil_model::Entity::delete_safety(link.into())?
+                .exec(&txn)
+                .await?;
+        }
+        for (item_id, count) in dedup_item_entries(parse_item_entries(&item_list)) {
+            insert_item_link(&txn, auth.info.id, id, item_id, count).await?;
+        }
     }
     txn.commit().await?;
 
     super::binary_doc::invalidate_doc_cache(db).await;
-    super::super::ws::ws_broadcast("MarkerUpdated", serde_json::json!(payload.id));
+    super::super::ws::ws_broadcast("MarkerUpdated", serde_json::json!(id));
     super::super::ws::ws_broadcast_debounced(
         "ItemBinaryPurged",
         serde_json::Value::Null,
@@ -1068,11 +1169,14 @@ pub async fn do_get_list_by_id(
     if payload.is_empty() {
         return Ok(CommonResponse::new(Ok(vec![])));
     }
-    // 越权 ID 过滤（Java selectListWithLargeInFilterByHiddenFlag）：
-    // 不可见 flag 的点位对调用者如同不存在。
+    // 越权 ID 与关联有效性过滤（Java `MarkerMapper.xml`
+    // `selectListWithLargeInFilterByHiddenFlag`）。
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
+    let allowed_vals: Vec<sea_orm::Value> = allowed.iter().copied().map(Into::into).collect();
+    let valid_ids_subquery = valid_marker_ids_query(&allowed_vals, Some(&payload));
+
     let items = marker_model::Entity::find_safety()
-        .filter(marker_model::Column::Id.is_in(payload))
+        .filter(marker_model::Column::Id.in_subquery(valid_ids_subquery))
         .filter(marker_model::Column::HiddenFlag.is_in(allowed))
         .all(db)
         .await?;
@@ -1089,6 +1193,63 @@ pub async fn do_get_list_by_id(
     Ok(CommonResponse::new(Ok(arr)).with_users(users))
 }
 
+/// Java `MarkerMapper.xml` 的 `valid_id_list`：至少存在一条**未删**的
+/// `marker_item_link` 指向未删且对该角色可见的 `item`、且该物品所属 `area`
+/// 未删且可见的点位 ID。
+///
+/// 关于 `marker_item_link` 的软删谓词：XML 里字面上没有写 `mil.del_flag`，
+/// 但 Java 的 `MarkerItemLink` 继承 `BaseEntity`，其 `delFlag` 带
+/// `@TableLogic(value = "false", delval = "true")` —— MyBatis-Plus 会给**所有**
+/// 走该 mapper 的查询自动追加 `del_flag = false`。所以语义上它确实过滤了软删
+/// 关联行；此处必须同样过滤，否则会多导出「只有已删关联」的点位（实测：不过
+/// 滤得 102,122 条，过滤后得 Java 同款的 101,920 条）。
+///
+/// `ids` 为 `Some` 时再按点位 ID 收窄（`selectListWithLargeInFilterByHiddenFlag`），
+/// `None` 即全量（`selectPageFilterByHiddenFlag`）。
+///
+/// `marker_doc` 的档案端点（`list_markers` / `list_diff_snapshot`）必须复用这一份
+/// 口径：Java 的两个 marker select 共用同一个 `valid_id_list` CTE，档案端点经
+/// `searchMarker(areaIdList = 全部地区)` 走的也是这段 SQL。曾经的实现只在 JSON
+/// 端点用了本函数、档案端点自行 join `marker_item_link ⋈ item` 而漏掉 area，
+/// 于是 area 已删除的点位会被写进档案。
+pub(crate) fn valid_marker_ids_query(
+    allowed: &[sea_orm::Value],
+    ids: Option<&[i64]>,
+) -> sea_orm::sea_query::SelectStatement {
+    use sea_orm::ExprTrait;
+    let mut query = sea_orm::sea_query::Query::select()
+        .distinct()
+        .column((mil_model::Entity, mil_model::Column::MarkerId))
+        .from(mil_model::Entity)
+        // `mil.del_flag = false`：Java 侧由 `@TableLogic` 自动追加（见上方注释）。
+        .and_where(Expr::col((mil_model::Entity, mil_model::Column::DelFlag)).eq(false))
+        .inner_join(
+            item_model::Entity,
+            Expr::col((item_model::Entity, item_model::Column::Id))
+                .equals((mil_model::Entity, mil_model::Column::ItemId))
+                .and(Expr::col((item_model::Entity, item_model::Column::DelFlag)).eq(false)),
+        )
+        .inner_join(
+            area_model::Entity,
+            Expr::col((area_model::Entity, area_model::Column::Id))
+                .equals((item_model::Entity, item_model::Column::AreaId))
+                .and(Expr::col((area_model::Entity, area_model::Column::DelFlag)).eq(false)),
+        )
+        .and_where(
+            Expr::col((item_model::Entity, item_model::Column::HiddenFlag)).is_in(allowed.to_vec()),
+        )
+        .and_where(
+            Expr::col((area_model::Entity, area_model::Column::HiddenFlag)).is_in(allowed.to_vec()),
+        )
+        .to_owned();
+    if let Some(ids) = ids {
+        query.and_where(
+            Expr::col((mil_model::Entity, mil_model::Column::MarkerId)).is_in(ids.to_vec()),
+        );
+    }
+    query
+}
+
 pub async fn do_get_page(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -1097,15 +1258,22 @@ pub async fn do_get_page(
     let db = &db.pg_conn;
     let allowed = _utils::types::allowed_hidden_flags(auth.info.role_id);
 
-    let size = payload.size.unwrap_or(10).min(200) as u64;
-    let current = payload.current.unwrap_or(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java PageSearchDto：current=0、size=10；MyBatis-Plus `size<0` 不拼
+    // LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
+    let win = payload.resolve();
 
-    // 可见性（Java selectPageFilterByHiddenFlag）：分页与计数同口径过滤
-    let query =
-        marker_model::Entity::find_safety().filter(marker_model::Column::HiddenFlag.is_in(allowed));
+    // 可见性（Java selectPageFilterByHiddenFlag：valid_id_list 联表 + 点位自身的
+    // hidden_flag / del_flag 谓词）：分页与计数同口径过滤，与 list_byid 一致。
+    // 注：Java 的该接口实测返回 500（MarkerMapper.xml 里 `selectPageFilterByHiddenFlag`
+    // 的 `${ew.customSqlSegment}` 之后直接接 `marker.hidden_flag`，缺 `and`），本仓库
+    // 按该 SQL 的语义实现、不复刻 Java 的 500 崩溃。
+    let allowed_vals: Vec<sea_orm::Value> = allowed.iter().copied().map(Into::into).collect();
+    let valid_ids_subquery = valid_marker_ids_query(&allowed_vals, None);
+    let query = marker_model::Entity::find_safety()
+        .filter(marker_model::Column::Id.in_subquery(valid_ids_subquery))
+        .filter(marker_model::Column::HiddenFlag.is_in(allowed));
     let total = query.clone().count(db).await?;
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = query.limit(win.limit).offset(win.offset).all(db).await?;
 
     let ids: Vec<i64> = items.iter().map(|m| m.id).collect();
     let item_map = marker_item_map(db, &ids).await?;
@@ -1119,7 +1287,7 @@ pub async fn do_get_page(
     let users = super::sys_user_map(db, &user_ids).await?;
     Ok(CommonResponse::new(Ok(MarkerListResponse {
         total: total as usize,
-        size: Some(size as i64),
+        size: Some(win.size),
         items: arr,
     }))
     .with_users(users))
@@ -1138,17 +1306,21 @@ pub async fn do_delete(
     // 软删本体 + item 关联 + 连线包单一事务：级联逐行写入中途失败不能留下
     // 「点位已删、连线还在」的半删状态。
     let txn = pg.begin().await?;
-    if let Some(m) = marker_model::Entity::find_safety_by_id(id).one(pg).await? {
+    if let Some(m) = marker_model::Entity::find_safety_by_id(id)
+        .one(&txn)
+        .await?
+    {
         if !allowed_flags.contains(&(m.hidden_flag as i32)) {
             return Err(DomainError::Business("无权操作该点位".into()).into());
         }
-        // 历史（Java deleteMarker.saveHistory）：记录**删除前**状态。
+        // 历史（Java deleteMarker.saveHistory）：在删除事务内记录**删除前**状态，
+        // 避免后续级联失败回滚时遗留孤立的 Deleted 历史行。
         {
-            let items_before = marker_item_map(pg, std::slice::from_ref(&id)).await?;
-            let linkage_before = marker_linkage_map(pg, std::slice::from_ref(&id)).await?;
+            let items_before = marker_item_map(&txn, std::slice::from_ref(&id)).await?;
+            let linkage_before = marker_linkage_map(&txn, std::slice::from_ref(&id)).await?;
             let content = marker_history_content(&m, &items_before, Some(&linkage_before));
             super::history::record(
-                pg,
+                &txn,
                 _utils::types::HistoryOperationType::Position,
                 _utils::types::HistoryEditType::Deleted,
                 id,

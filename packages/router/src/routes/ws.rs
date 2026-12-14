@@ -70,9 +70,7 @@ pub async fn ws_handshake_key(
     query_token: Option<String>,
     user_id: &str,
 ) -> Result<String, StatusCode> {
-    let auth_required = std::env::var("WS_AUTH_REQUIRED")
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
-        .unwrap_or(true);
+    let auth_required = _utils::env_flags::env_flag_default_on("WS_AUTH_REQUIRED");
 
     if !auth_required {
         let well_formed = !user_id.is_empty()

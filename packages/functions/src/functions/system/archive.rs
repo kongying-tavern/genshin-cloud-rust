@@ -136,25 +136,31 @@ fn extract_archive(body: &serde_json::Value) -> String {
 }
 
 /// Get the latest archive for a given slot index.
-/// 最新存档即 1 号历史记录（`data` 数组首条）。
+/// 最新存档即 1 号历史记录（`data` 数组首条）。槽位不存在按 Java
+/// `getLastArchive`（SysUserArchiveService.java:48-55）报业务错误
+/// 「存档不存在」（不再返回 data:null）。
 pub async fn do_get_last(
     db: &DatabaseConnectionMap,
     _auth: AuthInfo,
     user_id: i64,
     slot_index: i64,
-) -> Result<CommonResponse<Option<SysArchiveVo>>> {
+) -> Result<CommonResponse<SysArchiveVo>> {
     let db = &db.pg_conn;
     let slot_index = i32::try_from(slot_index).map_err(|_| anyhow!("slot_index out of range"))?;
     let row = find_slot_row(db, user_id, slot_index).await?;
-    let Some(row) = row else {
-        return Ok(CommonResponse::new(Ok(None)));
-    };
-    let latest = parse_entries(&row.data).first().map(|e| entry_to_vo(e, 1));
+    let row = row.ok_or_else(|| DomainError::Business("存档不存在".into()))?;
+    // 空历史在 Java 侧是 IndexOutOfBounds 崩溃路径（getArchiveVo(1) 取首条），
+    // 不复刻崩溃：与「槽位不存在」同一业务文案收敛。
+    let latest = parse_entries(&row.data)
+        .first()
+        .map(|e| entry_to_vo(e, 1))
+        .ok_or_else(|| DomainError::Business("存档不存在".into()))?;
     Ok(CommonResponse::new(Ok(latest)))
 }
 
 /// Get all history archives for a given slot index.
-/// 返回单个 `SysArchiveSlotVo`（Java `getSlot`；槽位不存在报错同 Java 语义）。
+/// 返回单个 `SysArchiveSlotVo`（Java `getSlot`，SysUserArchiveService.java:62-68；
+/// 槽位不存在的文案是「存档不存在」，不是「槽位不存在」）。
 pub async fn do_get_history(
     db: &DatabaseConnectionMap,
     _auth: AuthInfo,
@@ -165,7 +171,7 @@ pub async fn do_get_history(
     let slot_index = i32::try_from(slot_index).map_err(|_| anyhow!("slot_index out of range"))?;
     let row = find_slot_row(db, user_id, slot_index)
         .await?
-        .ok_or_else(|| DomainError::Business("槽位不存在".into()))?;
+        .ok_or_else(|| DomainError::Business("存档不存在".into()))?;
     Ok(CommonResponse::new(Ok(row_to_slot_vo(row))))
 }
 
@@ -206,14 +212,15 @@ pub async fn do_get_all_history(
 
 /// Save (put) an archive to a slot.
 ///
-/// 同一 `user_id + slot_index` 最多保留一行：
-/// - 首次保存：插入槽位行，`data = [entry]`；
-/// - 再次保存：向 `data` 数组头部插入新条目（Java `saveArchive` 的
-///   `add(0, ...)`），与最新一条一致时不写入并返回 false（RBoolean 契约），
-///   超过上限挤掉最旧一条。
+/// Java 有两条独立通路（SysUserArchiveController）：
+/// - `PUT /{slot_index}/{name}` = `createSlotAndSaveArchive`：槽位已存在 →
+///   业务错误「槽位下标冲突，请重新选择下标」（SysUserArchiveService.java:94-95）；
+/// - `POST /save/{slot_index}` = `saveArchive`：向既有槽位的 `data` 数组头部
+///   插入新条目（`add(0, ...)`），与最新一条一致时不写入并返回 false
+///   （RBoolean 契约），超过上限挤掉最旧一条。
 ///
 /// 请求体为任意 JSON：前端直接上传存档 JSON 字符串；兼容
-/// `{time, archive, historyIndex}` 包装体。`name`（PUT 端点）非空时顺带更新槽位名。
+/// `{time, archive, historyIndex}` 包装体。
 pub async fn do_save(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -239,6 +246,10 @@ pub async fn do_save(
 
     match find_slot_row(db, user_id, slot_index).await? {
         Some(row) => {
+            // PUT（createSlotAndSaveArchive）：槽位已存在即冲突，Java 不做覆盖
+            if name.is_some() {
+                return Err(DomainError::Business("槽位下标冲突，请重新选择下标".into()).into());
+            }
             let mut entries = parse_entries(&row.data);
             // 幂等去重（Java saveArchive / 前端 RBoolean 契约）：与该槽位
             // 最新一条存档内容一致时不写入，返回 false。
@@ -251,10 +262,8 @@ pub async fn do_save(
 
             let mut am: archive_model::ActiveModel = row.into();
             am.data = Set(serde_json::to_value(&entries)?);
-            if let Some(n) = name.filter(|n| !n.is_empty()) {
-                am.name = Set(Some(n));
-            }
-            // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+            // （此分支 name 恒为 None：带 name 的 PUT 在上面按冲突拒绝）
+            // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(user_id));
             am.update_time = Set(Some(now));
             archive_model::Entity::update_safety(am)?.exec(db).await?;

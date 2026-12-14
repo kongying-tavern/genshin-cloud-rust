@@ -136,8 +136,13 @@ At minimum, assert the entity table name matches the Java side and that the
 `hidden_flag` / `version` columns exist (see
 `tests/rust/tests/area/area_domain_test.rs`). These are compile-time + value
 assertions and need no database connection. DB-backed integration tests live
-in `tests/rust/tests/*_db_test.rs` and self-skip unless `GCS_TEST_DB` is set
-(see `tests/docker/docker-compose.e2e.yml` and the CI `DB integration` job).
+in `tests/rust/tests/*_db_test.rs` and `write_validation_test.rs`: they skip
+when `GCS_TEST_DB` is unset, and **fail closed** (panic on Postgres connection
+errors) once `GCS_TEST_DB` is set. Redis-backed tests (`redis_cache_db`, and
+OAuth session assertions in `api_db`) likewise fail closed when
+`GCS_TEST_REDIS` is set (degrading with a notice when unset); `res_db`
+requires MinIO under `GCS_TEST_DB` and is excluded from the CI
+`DB integration` job (run it locally against `tests/docker/docker-compose.e2e.yml`).
 
 ```rust
 # [test]
@@ -154,7 +159,17 @@ fn area_entity_table_name_matches_java() {
 
 `update_safety` / `delete_safety`)
 
+- [ ] Paginated endpoints take their window from `Pagination::resolve()` — no
+  per-endpoint `size` clamp or offset arithmetic; sort keys parse like Java
+  `List<String>` with unknown keys ignored
+- [ ] DB-backed cases hold in the shared-schema CI order: align the id sequence
+  before seeding through an auto-increment id, and create every table the case
+  relies on instead of counting on an earlier binary
 - [ ] DTO/VO fields are `camelCase` (Java parity)
 - [ ] `do_list` supports `hidden_flag` filtering where the Java side does
 - [ ] Route handlers registered in the parent `routes/api/mod.rs`
+- [ ] Every integer compared with a column carries the column's Rust type
+  (`-1i64`, `0i32`): sqlx caches prepared statements by SQL text, so one SQL
+  text behind two widths fails on a pooled connection — the `source_guard`
+  test rejects bare literals
 - [ ] Smoke test asserts table name + key columns

@@ -3,7 +3,7 @@ use chrono::Utc;
 
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    QueryFilter, QuerySelect,
+    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
     prelude::*,
 };
 
@@ -17,23 +17,50 @@ use _utils::{
     jwt::AuthInfo,
     models::{
         tag::{
-            TagAddRequest, TagAddResponse, TagListRequest, TagListResponse, TagUpdateRequest,
-            TagUpdateTypeRequest, TagVO,
+            TagAddRequest, TagListRequest, TagListResponse, TagUpdateRequest, TagUpdateTypeRequest,
+            TagVO,
         },
         wrapper::CommonResponse,
     },
     text::escape_like,
 };
 
-/// 新增标签
+/// 新增标签（响应为统一信封 `R<Long>`，与 tag_type/add 相同——此前是裸
+/// `{"id": …}`，前端 axios 读不到 `error` / `message` 槽位）
 pub async fn do_add(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
     payload: TagAddRequest,
-) -> Result<TagAddResponse> {
+) -> Result<CommonResponse<i64>> {
     auth.require_non_anonymous()?;
     let pg = &db.pg_conn;
     let now = Utc::now().naive_utc();
+
+    // 与 icon 域同口径的输入校验（该域 Java 侧不存在，此前只查了非空都没做）：
+    // 标签名去空白后不得为空，且不得与未软删的标签重名——重名会破坏「按 tag
+    // 解析图标」的链路。文案沿用 icon 域的「图标标签…」形态的同类措辞。
+    let tag_name = payload.tag.trim().to_string();
+    if tag_name.is_empty() {
+        return Err(DomainError::Business("标签名不能为空".into()).into());
+    }
+    let duplicate = tag_model::Entity::find_safety()
+        .filter(tag_model::Column::Tag.eq(&tag_name))
+        .count(pg)
+        .await?
+        > 0;
+    if duplicate {
+        return Err(DomainError::Business(format!("标签 [{tag_name}] 已存在")).into());
+    }
+    // icon_id 指向的图标必须存在且未删（缺省 0 表示不绑定）。
+    if payload.icon_id > 0 {
+        let icon_exists = _database::models::icon::icon::Entity::find_safety_by_id(payload.icon_id)
+            .one(pg)
+            .await?
+            .is_some();
+        if !icon_exists {
+            return Err(DomainError::Business("图标不存在".into()).into());
+        }
+    }
 
     let am = tag_model::ActiveModel {
         version: Set(1),
@@ -44,7 +71,7 @@ pub async fn do_add(
         creator_id: Set(Some(auth.info.id)),
         updater_id: Set(Some(auth.info.id)),
         del_flag: Set(false),
-        tag: Set(payload.tag),
+        tag: Set(tag_name),
         icon_id: Set(payload.icon_id),
         hidden_flag: Set(Some(0)),
         sort_index: Set(Some(0)),
@@ -53,16 +80,16 @@ pub async fn do_add(
     let res = tag_model::Entity::insert(am).exec(pg).await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
-    Ok(TagAddResponse {
-        id: res.last_insert_id,
-    })
+    Ok(CommonResponse::new(Ok(res.last_insert_id)))
 }
 
-/// 更新标签
+/// 更新标签（部分更新：请求里缺省 / null 的字段保持库中原值；`version`
+/// 携带时按客户端版本校验，语义同 icon_type 的乐观锁——不一致返回
+/// 「数据已更新，请刷新后重试」，缺省时沿用库内当前版本）
 pub async fn do_update(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -75,31 +102,54 @@ pub async fn do_update(
         .one(pg)
         .await?;
     let t = t.ok_or_else(|| DomainError::Business("Tag not found".into()))?;
+    // 乐观锁（请求 version 与库内当前版本不一致 → 业务错误；沿用 icon_type
+    // 的实现：update_safety 的 WHERE version 条件兜底并发窗口内的二次变更）
+    if let Some(v) = payload.version
+        && v != t.version
+    {
+        return Err(DomainError::Business("数据已更新，请刷新后重试".into()).into());
+    }
+
     let old_tag = t.tag.clone();
     let new_tag = payload.base.tag;
     let mut am: tag_model::ActiveModel = t.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
+    if let Some(v) = payload.version {
+        am.version = Set(v);
+    }
 
-    am.tag = Set(new_tag.clone());
-    am.icon_id = Set(payload.base.icon_id);
+    // Java BeanUtils.copyNotNull 语义（本域无 Java 基线，沿用同族实现）：
+    // 请求里缺省 / null 的字段保持库中原值
+    if let Some(icon_id) = payload.base.icon_id {
+        am.icon_id = Set(icon_id);
+    }
+    if let Some(new_tag) = &new_tag {
+        am.tag = Set(new_tag.clone());
+    }
 
-    tag_model::Entity::update_safety_strict(am, pg).await?;
+    // 标签改名与 tag_type_link 的同步重写在同一事务里：不能出现「tag 已改名、
+    // 旧关联还挂在旧名字下」的悬空状态。
+    let txn = pg.begin().await?;
+    tag_model::Entity::update_safety_strict(am, &txn).await?;
 
     // 改名时同步 tag_type_link（该表以 tag_name 为键，否则旧关联悬空）
-    if new_tag != old_tag {
+    if let Some(new_tag) = new_tag
+        && new_tag != old_tag
+    {
         ttl_model::Entity::update_many()
             .col_expr(
                 ttl_model::Column::TagName,
                 sea_orm::sea_query::Expr::value(new_tag.clone()),
             )
             .filter(ttl_model::Column::TagName.eq(old_tag))
-            .exec(pg)
+            .exec(&txn)
             .await?;
     }
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -139,12 +189,54 @@ pub async fn do_list(
         query = query.filter(tag_model::Column::Tag.is_in(tag_names));
     }
 
-    let size = payload.page.size.unwrap_or(10).min(200) as u64;
-    let current = payload.page.current.unwrap_or(1);
-    let offset = (current.saturating_sub(1) as u64).saturating_mul(size);
+    // 分页（Java PageSearchDto：current=0、size=10；MyBatis-Plus `size<0` 不拼
+    // LIMIT —— Rust 用 MAX_PAGE_SIZE 防护上限封顶，登记偏离）。
+    let win = payload.page.resolve();
 
     let total = query.clone().count(db).await? as i64;
-    let items = query.limit(size).offset(offset).all(db).await?;
+    let items = query.limit(win.limit).offset(win.offset).all(db).await?;
+
+    // 列表 VO 与 get/single、tag_doc 档案同契约：typeIdList（tag_type_link 按
+    // tag_name 反查）与图标 url 恒有值——此前恒为空数组 / 空串，调用方拿到的
+    // 行无法渲染图标与分类。批量反查当前页涉及的 tag_name 与 icon_id。
+    // 关联按 tag_name 反查，同页里同名的多行共用同一份 typeIdList（map 只读，
+    // 不消费）。
+    let tag_names: std::collections::BTreeSet<String> =
+        items.iter().map(|t| t.tag.clone()).collect();
+    let mut type_map: std::collections::HashMap<String, Vec<i64>> =
+        std::collections::HashMap::new();
+    if !tag_names.is_empty() {
+        // 关联行按主键（插入顺序）升序，typeIdList 的元素顺序才是确定的
+        //（与 tag_doc 的档案构建同口径）。
+        for link in ttl_model::Entity::find_safety()
+            .filter(ttl_model::Column::TagName.is_in(tag_names))
+            .order_by_asc(ttl_model::Column::Id)
+            .all(db)
+            .await?
+        {
+            type_map
+                .entry(link.tag_name)
+                .or_default()
+                .push(link.type_id);
+        }
+    }
+
+    let icon_ids: Vec<i64> = items
+        .iter()
+        .map(|t| t.icon_id)
+        .collect::<std::collections::BTreeSet<i64>>()
+        .into_iter()
+        .collect();
+    let mut url_map: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    if !icon_ids.is_empty() {
+        for icon in icon_model::Entity::find_safety()
+            .filter(icon_model::Column::Id.is_in(icon_ids))
+            .all(db)
+            .await?
+        {
+            url_map.insert(icon.id, super::rewrite_image_url(&icon.url));
+        }
+    }
 
     let list: Vec<TagVO> = items
         .into_iter()
@@ -157,10 +249,10 @@ pub async fn do_list(
                 .map(|dt| dt.and_utc().timestamp_millis() as f64),
             creator_id: t.creator_id,
             updater_id: t.updater_id,
-            tag: t.tag,
-            type_id_list: Vec::new(),
+            tag: t.tag.clone(),
+            type_id_list: type_map.get(&t.tag).cloned().unwrap_or_default(),
             icon_id: t.icon_id,
-            url: String::new(),
+            url: url_map.get(&t.icon_id).cloned().unwrap_or_default(),
         })
         .collect();
 
@@ -178,14 +270,37 @@ pub async fn do_delete(
 
     let t = tag_model::Entity::find_safety_by_id(id).one(pg).await?;
     let t = t.ok_or_else(|| DomainError::Business("Tag not found".into()))?;
+    let tag_name = t.tag.clone();
+    // 与按名删除（do_delete_by_name）同口径：先清 tag_type_link 再软删 tag，
+    // 两步同一事务。此前按 id 删除只翻 tag 本体，关联行留在库里成为孤儿，
+    // 两个删除入口因此留下两种终态。
+    let txn = pg.begin().await?;
+    ttl_model::Entity::update_many()
+        .col_expr(
+            ttl_model::Column::DelFlag,
+            sea_orm::sea_query::Expr::value(true),
+        )
+        .col_expr(
+            ttl_model::Column::UpdaterId,
+            sea_orm::sea_query::Expr::value(Some(auth.info.id)),
+        )
+        .col_expr(
+            ttl_model::Column::UpdateTime,
+            sea_orm::sea_query::Expr::value(Some(Utc::now().naive_utc())),
+        )
+        .filter(ttl_model::Column::TagName.eq(&tag_name))
+        .filter(ttl_model::Column::DelFlag.eq(false))
+        .exec(&txn)
+        .await?;
     let mut am: tag_model::ActiveModel = t.into();
     am.del_flag = Set(true);
     // 审计字段：软删也是修改，设置 update 组
     am.updater_id = Set(Some(auth.info.id));
-    tag_model::Entity::delete_safety(am)?.exec(pg).await?;
+    tag_model::Entity::delete_safety(am)?.exec(&txn).await?;
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -227,16 +342,19 @@ pub async fn do_update_type(
         }
     }
 
+    // 旧关联的软删与新关联的重建在同一事务里：中途失败不能留下「旧的删了、
+    // 新的没写」——那会让该标签从所有分类里消失。
+    let txn = pg.begin().await?;
     // 删除该 tag 的旧关联
     let links = ttl_model::Entity::find_safety()
         .filter(ttl_model::Column::TagName.eq(&payload.tag))
-        .all(pg)
+        .all(&txn)
         .await?;
     for mut link in links {
         // 审计字段：软删也是修改，设置 update 组（Model 原值随 into() 落库）
         link.updater_id = Some(auth.info.id);
         ttl_model::Entity::delete_safety(link.into())?
-            .exec(pg)
+            .exec(&txn)
             .await?;
     }
 
@@ -254,13 +372,14 @@ pub async fn do_update_type(
             type_id: Set(type_id),
             tag_name: Set(payload.tag.clone()),
         })
-        .exec(pg)
+        .exec(&txn)
         .await?;
     }
+    txn.commit().await?;
 
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -304,7 +423,7 @@ pub async fn do_create_by_name(
     .await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -325,23 +444,36 @@ pub async fn do_delete_by_name(
         .one(pg)
         .await?
         .ok_or_else(|| DomainError::Business("无删除的标签".into()))?;
-    // Java deleteTag：先删 tag_type_link 再删 tag，避免悬空关联
+    // Java deleteTag：先删 tag_type_link 再删 tag，避免悬空关联；两步同一事务。
+    let txn = pg.begin().await?;
+    // 关联行软删也是修改：审计列（updater_id / update_time）一并刷新——
+    // 此前只翻 del_flag，审计列停在创建时的值。update_time 以
+    // Option<NaiveDateTime> 绑定（与可空列定义对齐，值恒为 Some）。
     ttl_model::Entity::update_many()
         .col_expr(
             ttl_model::Column::DelFlag,
             sea_orm::sea_query::Expr::value(true),
         )
+        .col_expr(
+            ttl_model::Column::UpdaterId,
+            sea_orm::sea_query::Expr::value(Some(auth.info.id)),
+        )
+        .col_expr(
+            ttl_model::Column::UpdateTime,
+            sea_orm::sea_query::Expr::value(Some(Utc::now().naive_utc())),
+        )
         .filter(ttl_model::Column::TagName.eq(&tag_name))
-        .exec(pg)
+        .exec(&txn)
         .await?;
     let mut am: tag_model::ActiveModel = t.into();
     am.del_flag = Set(true);
     // 审计字段：软删也是修改，设置 update 组
     am.updater_id = Set(Some(auth.info.id));
-    tag_model::Entity::delete_safety(am)?.exec(pg).await?;
+    tag_model::Entity::delete_safety(am)?.exec(&txn).await?;
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -364,13 +496,13 @@ pub async fn do_update_by_name(
         .await?
         .ok_or_else(|| DomainError::Business("Tag not found".into()))?;
     let mut am: tag_model::ActiveModel = t.into();
-    // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+    // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
     am.updater_id = Set(Some(auth.info.id));
     am.icon_id = Set(icon_id);
     tag_model::Entity::update_safety_strict(am, pg).await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast_debounced(
-        "IconTagBinaryPurged",
+        "IconBinaryPurged",
         serde_json::Value::Null,
         super::super::ws::PURGE_DEBOUNCE_WINDOW,
     );
@@ -400,10 +532,11 @@ pub async fn do_get_single(
         .map(|l| l.type_id)
         .collect();
 
+    // 单个 tag 的 icon url 与 tag_doc 档案 / icon 响应同一规则过代理改写。
     let url = icon_model::Entity::find_safety_by_id(t.icon_id)
         .one(db)
         .await?
-        .map(|i| i.url)
+        .map(|i| super::rewrite_image_url(&i.url))
         .unwrap_or_default();
 
     Ok(CommonResponse::new(Ok(TagVO {

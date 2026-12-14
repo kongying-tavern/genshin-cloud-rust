@@ -19,8 +19,10 @@ pub async fn get_list(
     Path(self_flag): Path<i64>,
     Json(payload): Json<ItemTypeListRequest>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
-    match crate::functions::api::item_type::do_get_list(db.as_ref(), auth, self_flag != 0, payload)
-        .await
+    // Java `SysItemTypeController.getListType` 把路径里的 self 原样交给
+    // `ItemTypeService.listItemType`：只认 0（自身）/ 1（子级），其它值
+    // 两个分支都不进 → `new Page<>()` 的空页（total 0、size 10）。
+    match crate::functions::api::item_type::do_get_list(db.as_ref(), auth, self_flag, payload).await
     {
         Ok(v) => Ok((StatusCode::OK, Json(v))),
         Err(e) => Err(crate::routes::internal_error(e)),

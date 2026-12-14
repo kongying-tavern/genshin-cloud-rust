@@ -12,6 +12,10 @@ ignore = [
     # key; HMAC HS256 is the default when no RSA key is set). The advisory
     # targets PKCS#1 v1.5 decryption timing, which is never exercised.
     "RUSTSEC-2023-0071",
+    # chrono is unmaintained: it is a direct dependency of the workspace and
+    # of sea-orm / sea-query / sqlx / minio, so it cannot be replaced here
+    # before those crates move. Re-evaluate when they do.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]

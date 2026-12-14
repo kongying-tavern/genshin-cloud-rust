@@ -15,6 +15,7 @@ git clone https://github.com/langyo/genshin-cloud-rust.git   # 或仅拷贝 depl
 cd deploy
 cp .env.example .env
 # 编辑 .env：DB_* / MINIO_* / JWT_SECRET / HOST_PORT 必填
+# 注意：deploy.sh 不跑数据库迁移；全新库请先按第五节建表并写入 OAuth 客户端行
 
 # 2. 部署（默认 latest）
 ./deploy.sh
@@ -27,6 +28,29 @@ docker compose ps
 docker compose logs -f gcs-backend
 docker compose restart gcs-backend
 ```
+
+### 多行 PEM 变量（`JWT_RSA_PRIVATE_KEY_PEM` / `JWT_RSA_VERIFY_KEYS`）
+
+compose 的 `env_file` **不支持跨行的值**：写在 `.env` 里的 PEM 必须是单行，
+把换行写成字面的 `\n`（两个字符）。后端读取这两个变量时会自己把 `\n` 解码回
+真换行（`packages/utils/src/jwt.rs` 的 `decode_pem_escapes`），所以单行写法
+直接可用：
+
+```bash
+# .env（单行，反斜杠 n 是字面量）
+JWT_RSA_PRIVATE_KEY_PEM=-----BEGIN PRIVATE KEY-----\nMIIEv...\n-----END PRIVATE KEY-----
+```
+
+`JWT_RSA_VERIFY_KEYS` 的每个条目同样适用；真正的多行 PEM 会原样通过。
+不需要额外的入口脚本或镜像改造。
+
+**历史坑**：在解码落地之前，单行写法会让后端拿到 `\n` 字面量而不是换行，
+解析失败后**静默回退 HS256**（日志出现 `failed to parse RSA private key PEM
+... falling back to HS256`，JWKS 退化成 `{"keys":[]}`）。这种状态不会让任何
+请求失败，所以很难被注意到。
+
+**验证方法**：`curl -s localhost:$HOST_PORT/.well-known/jwks.json` 至少要
+看到 `genshin-cloud-rsa-v1` 一把钥匙；`{"keys":[]}` 说明私钥没被解析。
 
 ## 三、nginx 反代（可选，域名访问）
 
@@ -59,11 +83,110 @@ server {
 
   ```bash
   curl -s http://127.0.0.1:8101/.well-known/jwks.json
+  # /oauth/token 要求 OAuth 客户端凭据（Basic 头），否则一律 401
   curl -s -X POST http://127.0.0.1:8101/oauth/token \
+    -u '<your-client-id>:<your-client-secret>' \
     -F grant_type=password -F username=<user> -F password=<pass>
   ```
 
-## 五、当前线上归属
+## 五、OAuth 客户端行（全新库必做）
+
+`/oauth/token` 的每一类 grant（登录、刷新、`client_credentials`）都先校验
+**OAuth 客户端**凭据，对照 `oauth_client_details` 表（对齐 Java
+`clients.withClientDetails(...)`）。与 Java 共用的线上库里这张表已存在、行由
+Java 侧维护——此时什么都不用做。表缺失或没有可用客户端行时，**所有登录一律
+401**：这是有意的 fail-closed，不是故障。
+
+1. **建表**（仅全新库）：迁移 `m20261129_000001_oauth_client_details` 按 Java
+   的 DDL 建 `oauth_client_details`（表已存在时为 no-op）。在有源码的机器上执行：
+
+   ```bash
+   cargo run -p _migration -- up        # 应用全部待执行迁移
+   cargo run --bin init_db -- --check   # 可选：漂移检测（只读）
+   ```
+
+1. **写入客户端行**：`client_id` / `client_secret` 必须与前端构建时的
+   `VITE_API_AUTH_USERNAME` / `VITE_API_AUTH_PASSWORD` 一致。密钥按 Spring
+   委托式 `PasswordEncoder` 编码，生产建议 `{bcrypt}`：
+
+   ```bash
+   # 生成 bcrypt 哈希（$2a$ / $2b$ / $2y$ 均可）
+   htpasswd -bnBC 10 "" '<your-client-secret>' | tr -d ':\n'
+   ```
+
+   ```sql
+   -- 占位值均为示例；请替换成自己的 client_id 与上一步得到的哈希
+   INSERT INTO genshin_map.oauth_client_details
+     (version, create_time, update_time, del_flag,
+      client_id, client_secret, scope, authorized_grant_types, auto_approve)
+   VALUES
+     (1, now(), now(), false,
+      '<your-client-id>', '{bcrypt}<bcrypt-hash-of-your-client-secret>',
+      'all', 'client_credentials,password,refresh_token', 'true');
+   ```
+
+   `authorized_grant_types` 须包含实际使用的 grant；不在列表里的 grant 返回 400
+   `unauthorized_client`。`{noop}<明文>` 也受支持，仅限一次性环境。
+
+1. **上线前自查**（与 Java 共用库时同样建议做）：本后端只认 `{noop}` 与
+   `{bcrypt}` 两种前缀，其它前缀（如 `{sha256}`）或无前缀的行会被判为无效
+   客户端。下面的查询只看前缀，不输出密钥：
+
+   ```sql
+   SELECT client_id,
+          CASE WHEN client_secret LIKE '{%}%' THEN split_part(client_secret, '}', 1) || '}'
+               ELSE '(no prefix)' END AS scheme,
+          authorized_grant_types, del_flag
+   FROM genshin_map.oauth_client_details;
+   ```
+
+   本地 / CI 环境可以用 `scripts/seed_oauth_client.py` 播种假客户端（`{noop}`
+   编码，拒绝写非 loopback 的库）。
+
+## 六、从 Java 后端切换过来时的一次性清理
+
+评分统计（`score_stat`）的日界口径两端不同：Java 取 JVM 默认时区（容器未设
+`TZ` 即 UTC），本后端固定按 +08:00。与 Java 共用过同一个库时，库里会残留 Java
+写的 `score_stat` 行——本后端再生成时清不掉它们，宽区间查询会重复计数。切换后
+做一次清理：
+
+```sql
+-- 只读盘点：Java 写的行（本后端写的行 span_start_time 恒为 UTC 16:00:00）
+-- 非默认 DB_SCHEMA 时，把下面的 score_stat 换成你的 schema 名
+SELECT * FROM score_stat
+WHERE scope = 'PUNCTUATE' AND span = 'DAY' AND del_flag = false
+  AND extract(hour FROM span_start_time) <> 16;
+```
+
+对盘点出的每一行，取它 `span_start_time` 的日期 `K`（Java 的 DAY 桶是
+`K 00:00:00Z .. K 23:59:59Z`），按前端的两天窗口 `[K, K+1]` 调一次
+`POST /api/score/generate`。该请求的清除窗口是
+`[(K-1) 16:00Z, (K+1) 15:59:59Z]`，正好罩住这一行；该日期之后被软删，同一批
+数据按 +08:00 重新写桶。不要用「盘点出的日期再加一天」去调——`[K+1, K+2]`
+的窗口起点在 Java 行之后，清不掉它。详见文档站的 Java 同步路线图
+（2026-12-09 第二波）。
+
+**行数很多时不要逐日调用**：一次切换实测有 12175 行、跨 983 个日期，逐日
+调用等于 983 次生成请求。等价且快得多的做法是一次性软删这些行——`generate`
+对旧数据的处理就是「打上 `del_flag` 再按 +08:00 重写桶」，所以：
+
+```sql
+BEGIN;
+UPDATE score_stat SET del_flag = true, update_time = now()
+WHERE scope = 'PUNCTUATE' AND span = 'DAY' AND del_flag = false
+  AND extract(hour FROM span_start_time) <> 16;
+COMMIT;
+```
+
+重写按需发生：下一次对该区间的 `generate`（或前端触发的重算）会重建 +08:00
+的桶。软删不会动其它 `scope` / `span` 的行。
+
+**别用「离谱的窗口」去试**：`startTime` / `endTime` 超出可表示范围时确实会
+饱和（`0001-01-02` / `9999-01-01`）并且不写任何行，但那个窗口会罩住**全库
+历史**，服务端要把它扫完——实测在真实数据量上会撞上 60 秒请求超时并回 408。
+饱和是「不回落成今天」的保护，不是一次可以随便发的大范围清理。
+
+## 七、当前线上归属
 
 > 发布/生产状态属于维护者义务：每次正式部署或环境交接后在此登记；「未定」即状态未定，由维护者填写。
 

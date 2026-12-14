@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::models::Pagination;
+use crate::models::{Pagination, marker::jackson};
 
-/// 标签基础请求模型
+/// 标签基础请求模型（新增用：tag / iconId 必填）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TagBaseRequest {
@@ -15,17 +15,31 @@ pub struct TagBaseRequest {
 /// 新增标签请求
 pub type TagAddRequest = TagBaseRequest;
 
+/// 更新标签的基础字段（部分更新：缺省 / null 保持库中原值）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagUpdateBaseRequest {
+    /// 标签名（缺省 / null 保持原值；改名时 tag_type_link 同步重写）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub tag: Option<String>,
+    /// 图标 ID（缺省 / null 保持原值）
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
+    pub icon_id: Option<i64>,
+}
+
 /// 更新标签请求
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TagUpdateRequest {
     /// 标签 ID
     pub id: i64,
-    /// 乐观锁版本号
-    pub version: i64,
-    /// 基础标签信息
+    /// 乐观锁版本号：携带时按客户端版本校验（不一致 → 「数据已更新，请刷新
+    /// 后重试」），缺省 / null 不校验（沿用库内当前版本，语义同 icon_type）
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
+    pub version: Option<i64>,
+    /// 基础标签信息（部分更新）
     #[serde(flatten)]
-    pub base: TagBaseRequest,
+    pub base: TagUpdateBaseRequest,
 }
 
 /// 更新标签类型关联请求（特殊接口用）
@@ -88,11 +102,4 @@ pub struct TagListResponse {
     pub total: i64,
     #[serde(rename = "record")]
     pub list: Vec<TagVO>,
-}
-
-/// 标签新增响应
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TagAddResponse {
-    pub id: i64,
 }

@@ -69,16 +69,17 @@ let md5_hex = format!("{:x}", digest);
 
 marker 是数据量最大的域，切页策略在 `marker_doc.rs`：
 
-1. 查所有正式点位（`find_safety` 已过滤软删除）；
-1. **按 `hidden_flag` 分组**（`BTreeMap`，升序）——可见性隔离是第一优先级，详见
-
-[标记文档](./hidden-and-special-flags.md)。普通玩家只下 `Visible` 组，测试
-服玩家才下其他组；
-
+1. 查所有未软删且至少有一条有效物品关联的点位（按 `id` 升序；每个点位的
+   `itemList` 按 `itemId` 升序，对齐 Java `MarkerDaoImpl.getMarkerVoGroups`；
+   `list_markers` 与差异快照保持各自原有的排序语义）；
+1. **按生效 `hidden_flag` 分组**（经物品 / 地区两级 flag 覆盖后的分组键，
+   `BTreeMap` 升序）——可见性隔离是第一优先级，详见
+   [标记文档](./hidden-and-special-flags.md)。普通玩家只下 `Visible` 与
+   `Suprise` 组，测试服玩家才下 `Beta` 组（Java 因 `CacheSplitterEnum` 的
+   `TEST` / `BETA` 枚举名缺口静默丢弃了 `Beta` 分组；Rust 刻意导出 `Beta`
+   分页，并按角色可见性仅对 `ADMIN` / `MAP_BETA` 下发）；
 1. **正式组（`hidden_flag = Visible = 0`）再按 `id / 3000` 切页**——每个点位 id 落在
-
-`[0,3000)`、`[3000,6000)`、`[6000,9000)` … 哪个区间，就属于哪一页；
-
+   `[0,3000)`、`[3000,6000)`、`[6000,9000)` … 哪个区间，就属于哪一页；
 1. **其他 flag 组不切页**，整组一个 MD5（这些组数据量小，没必要切）；
 1. 每页各自走「序列化 → GZIP → MD5」。
 
@@ -104,21 +105,28 @@ Java 侧 `refreshMarkerBinaryList` 完全一致，**改它会同时动到前端�
 
 ### 3.3 item（物品）——按 flag 分组，不切页
 
-`item_doc.rs`：物品数量远少于 marker，**每个 `hidden_flag` 组就是一个页**（index 0），
-组内不再切。逻辑更简单：分组 → 每组各自压缩算 MD5。
+`item_doc.rs`：物品数量远少于 marker，**按两级地区覆盖后的生效 `hidden_flag`
+分组，每组就是一个页**（index 0），组内不再切。每页内 `typeIdList` 按
+`typeId` 升序，`count` 只累加可被本组 flag 覆盖的桶（对齐 Java
+`ItemDaoImpl.getItemVoGroups`）。与 `marker_doc` 一样，Rust 导出 `Beta`
+分页，不复刻 Java `CacheSplitterEnum` 的枚举名缺口。
 
-### 3.4 MarkerLinkage 与 Tag——单 blob，不分页
+### 3.4 MarkerLinkage、icon 与 Tag——单 blob，不分页
 
 `marker_link_doc.rs` 是**单 blob 变体**：整个数据集一个 MD5，不按 flag 分、不切页。
 它还提供两个视图：
 
-- `all_list_bin`：扁平的关联边数组；
-- `all_graph_bin`：邻接表（`marker_id → [linked_marker_id, ...]`），客户端用来渲染
+- `all_list_bin`：`{groupId: [MarkerLinkageVo]}`（已做 reverse 与路径坐标回填）；
+- `all_graph_bin`：`{groupId: GraphVo{relations, relRefs, pathRefs}}`，服务端
+  预计算好连线图供客户端渲染。关系 ID 使用全响应确定且全局唯一的 `c{seq}`
+  计数器（Java 经 `AccumulatorCache.newId()` 为每条分配随机 UUID），保证同一份
+  数据多次导出的 MD5 稳定。
 
-「这个神瞳和那个宝箱是一组」「这条锄地路线按顺序连起来」的连线。
-
-Tag（图标分类）与 icon（图标归档）同样是单 blob。这几类数据量小、且整体性强
-（拆开没意义），所以一个 MD5 搞定。
+`icon_doc.rs`（图标归档）与 `tag_doc.rs`（图标标签归档）同样是单 blob。其中
+`icon_doc` 输出 Java `IconVo` 完整的 11 个字段（`version` / `id` /
+`creatorId` / `createTime` / `updaterId` / `updateTime` / `tag` /
+`typeIdList` / `url` / `urlVariants` / `description`，不再输出遗留 `name`）。
+这几类数据量小且整体性强，所以一个 MD5 搞定。
 
 ## 4. 每域两个端点：MD5 清单 + 字节流
 
@@ -189,8 +197,12 @@ Rust 侧已在 `binary_doc.rs` 落地**双层缓存**，语义与 Java 对齐并
 | Caffeine `neverRefreshCacheManager` | moka 进程内缓存 + Redis 二级缓存（TTL 3600s，epoch 版本化失效，见[第 5 节](#5-java-vs-rust缓存层的实现差异)） |
 | `BinaryMD5Vo { md5, time }` | `BinaryMd5Vo { md5, time }`（`serde camelCase`） |
 
-压缩字节、MD5 数值、切页边界（`id / 3000`）、flag 分组顺序都与 Java 一致，因此
-Rust 后端可以和现有 Java 前端无缝对接，前端无需感知后端语言切换。
+切页边界（`id / 3000`）、flag 分组顺序与 JSON 键字母序对齐 Java，但压缩字节与
+MD5 数值**不与 Java 一致**（Rust 显式输出 `"field": null` 而 Java 的
+`JsonUtils.defaultWriteFeatures` 省略 null 键，且 GZIP 实现与时间戳格式不同；
+同时 Rust 导出 Java 因 `CacheSplitterEnum` 缺口丢掉的 `Beta` 分页）。因此
+MD5 仅在同一实现内稳定，不得跨后端复用为缓存键；前端按各自后端返回的 MD5 清单
+增量同步即可，无需感知后端语言切换。
 
 ## 8. 已知简化与后续待办
 

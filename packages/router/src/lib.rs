@@ -7,6 +7,7 @@
 //! stays in `main.rs`; that binary consumes this crate like any other
 //! downstream crate.
 
+pub mod framework;
 pub mod functions;
 pub mod middlewares;
 pub mod routes;

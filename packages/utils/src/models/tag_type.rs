@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::models::Pagination;
+use crate::models::{Pagination, marker::jackson};
 
-/// 标签类型基础请求模型
+/// 标签类型基础请求模型（新增用：name / parentId 必填）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TagTypeBaseRequest {
@@ -18,17 +18,34 @@ pub struct TagTypeBaseRequest {
 /// 新增标签类型请求
 pub type TagTypeAddRequest = TagTypeBaseRequest;
 
+/// 更新标签类型的基础字段（部分更新：缺省 / null 保持库中原值）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagTypeUpdateBaseRequest {
+    /// 分类名称（缺省 / null 保持原值）
+    #[serde(default, deserialize_with = "jackson::optional_string")]
+    pub name: Option<String>,
+    /// 父级分类 ID（缺省 / null 保持原值；显式变更时联动新旧父级的末端标志）
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
+    pub parent_id: Option<i64>,
+    /// 是否为末端类型：接受但始终按子级数重算覆盖（与 icon_type 同语义）
+    #[serde(default, deserialize_with = "jackson::optional_bool")]
+    pub is_final: Option<bool>,
+}
+
 /// 更新标签类型请求
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TagTypeUpdateRequest {
     /// 标签类型 ID
     pub id: i64,
-    /// 乐观锁版本号
-    pub version: i64,
-    /// 基础标签类型信息
+    /// 乐观锁版本号：携带时按客户端版本校验（不一致 → 「数据已更新，请刷新
+    /// 后重试」），缺省 / null 不校验（沿用库内当前版本，语义同 icon_type）
+    #[serde(default, deserialize_with = "jackson::optional_i64")]
+    pub version: Option<i64>,
+    /// 基础标签类型信息（部分更新）
     #[serde(flatten)]
-    pub base: TagTypeBaseRequest,
+    pub base: TagTypeUpdateBaseRequest,
 }
 
 /// 标签类型列表查询请求模型
@@ -37,11 +54,18 @@ pub struct TagTypeUpdateRequest {
 pub struct TagTypeListRequest {
     /// 分类名称（模糊搜索）
     pub name: Option<String>,
-    /// 父级分类 ID
+    /// 父级分类 ID（typeIdList 缺省时生效，等价于 typeIdList: [parentId]）
     pub parent_id: Option<i64>,
-    /// 分类 ID 列表（前端契约 typeIdList；-1 表示根/全部，仅对正数 ID 过滤）
+    /// 分类 ID 列表（父级导航的主参数，前端 pageTypeManager 契约：
+    /// [-1] = 根分类、[nodeId] = 该节点的直接子级；优先于 parentId）
     pub type_id_list: Option<Vec<i64>>,
-    /// 是否遍历子类型
+    /// 是否遍历子类型：接受但不参与过滤——Java listIconType 的
+    /// PageAndTypeSearchDto 同样没有该字段（JSON 里出现即被静默忽略），
+    /// 保留解析兼容
+    #[serde(
+        default,
+        deserialize_with = "crate::models::marker::jackson::optional_bool"
+    )]
     pub is_traverse: Option<bool>,
 
     #[serde(flatten)]
@@ -73,11 +97,4 @@ pub struct TagTypeListResponse {
     pub list: Vec<TagTypeVO>,
     /// 页大小（Java PageListVo 契约）
     pub size: i64,
-}
-
-/// 标签类型新增响应
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TagTypeAddResponse {
-    pub id: i64,
 }

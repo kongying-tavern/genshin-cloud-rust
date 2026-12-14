@@ -208,21 +208,21 @@ async fn load_vos(
 /// 将数据库模型转换为前端 VO（字段与前端 `MarkerLinkageVo` 对齐）
 pub(crate) fn model_to_vo(it: linkage_model::Model) -> MarkerLinkVO {
     MarkerLinkVO {
-        id: it.id,
         version: it.version,
-        group_id: Some(it.group_id),
-        from_id: it.from_id,
-        to_id: it.to_id,
-        link_action: Some(it.link_action),
-        link_reverse: Some(it.link_reverse),
-        path: it.path.and_then(|j| serde_json::from_value(j).ok()),
-        creator_id: it.creator_id,
+        id: it.id,
         updater_id: it.updater_id,
         // DB 更新时间为空时回退创建时间，保证前端增量判断（updateTime）可用
         update_time: it
             .update_time
             .or(Some(it.create_time))
             .map(|t| t.and_utc().timestamp_millis() as f64),
+        group_id: Some(it.group_id),
+        from_id: it.from_id,
+        to_id: it.to_id,
+        link_action: it.link_action,
+        link_reverse: Some(it.link_reverse),
+        path: it.path.and_then(|j| serde_json::from_value(j).ok()),
+        extra: it.extra,
     }
 }
 
@@ -231,15 +231,52 @@ fn pair_key(a: i64, b: i64) -> (i64, i64) {
     (a.min(b), a.max(b))
 }
 
+/// 落库的 `link_action`：Java 写入时做
+/// `StrUtil.blankToDefault(linkageVo.getLinkAction(), "")`——缺省、null 与纯
+/// 空白一律存空串（列默认值也是 `''`），非空白原样保留。读侧仍按可空处理，
+/// 兼容早期由本仓库写入 NULL 的行；不能存 NULL：本仓库早期 `init_db` 建出的
+/// 该列是 NOT NULL。
+fn stored_link_action(action: Option<String>) -> Option<String> {
+    Some(match action {
+        Some(action) if !action.trim().is_empty() => action,
+        _ => String::new(),
+    })
+}
+
 /// do_link 的待落库行：既有关联行（含软删）或新建行，附提交值与删除标记。
 struct PendingLink {
     existing: Option<linkage_model::Model>,
     from_id: i64,
     to_id: i64,
     link_reverse: bool,
-    link_action: Option<MarkerLinkageLinkAction>,
+    link_action: Option<String>,
     path: Option<serde_json::Value>,
     del: bool,
+}
+
+/// Java `MarkerLinkageHelperService.checkLinkList`（判定顺序与文案一致）：
+/// 逐条校验端点——缺省 / null 与 `<= 0` 同为「无效的关联节点ID」（HTTP 200 +
+/// 文案，而非 400），`fromId == toId` 为「不能将点位关联到自身」；全部通过后
+/// 列表为空则报「关联数据不可为空」。返回与入参同序的 `(fromId, toId)`。
+fn check_link_list(payload: &[MarkerLinkage]) -> Result<Vec<(i64, i64)>> {
+    for p in payload {
+        let (Some(from_id), Some(to_id)) = (p.from_id, p.to_id) else {
+            return Err(DomainError::Business("无效的关联节点ID".into()).into());
+        };
+        if from_id <= 0 || to_id <= 0 {
+            return Err(DomainError::Business("无效的关联节点ID".into()).into());
+        }
+        if from_id == to_id {
+            return Err(DomainError::Business("不能将点位关联到自身".into()).into());
+        }
+    }
+    if payload.is_empty() {
+        return Err(DomainError::Business("关联数据不可为空".into()).into());
+    }
+    Ok(payload
+        .iter()
+        .map(|p| p.from_id.zip(p.to_id).expect("endpoints validated above"))
+        .collect())
 }
 
 /// 建立关联（Java `MarkerLinkageService.linkMarker` + `patchLinkSearchMap`）：
@@ -256,27 +293,16 @@ pub async fn do_link(
     auth.require_non_anonymous()?;
     let pg = &db.pg_conn;
 
-    // 校验（Java checkLinkList 同文案）：非空、端点合法、禁止自关联。
-    if payload.is_empty() {
-        return Err(DomainError::Business("关联数据不可为空".into()).into());
-    }
-    for p in &payload {
-        if p.from_id <= 0 || p.to_id <= 0 {
-            return Err(DomainError::Business("无效的关联节点ID".into()).into());
-        }
-        if p.from_id == p.to_id {
-            return Err(DomainError::Business("不能将点位关联到自身".into()).into());
-        }
-    }
+    let endpoints = check_link_list(&payload)?;
 
     let group_id = uuid::Uuid::new_v4().simple().to_string();
 
     // 变更集（Java LinkChangeVo）：先收提交端点，再补既有关联行的组与端点
     let mut affected_groups: Vec<String> = Vec::new();
     let mut affected_markers: HashSet<i64> = HashSet::new();
-    for p in &payload {
-        affected_markers.insert(p.from_id);
-        affected_markers.insert(p.to_id);
+    for &(from_id, to_id) in &endpoints {
+        affected_markers.insert(from_id);
+        affected_markers.insert(to_id);
     }
     let endpoint_vec: Vec<i64> = affected_markers.iter().copied().collect();
 
@@ -323,14 +349,14 @@ pub async fn do_link(
             del: true,
         });
     }
-    for p in &payload {
+    for (p, &(src_from, src_to)) in payload.iter().zip(&endpoints) {
         // 存储方向规范化：from>to 时交换并置反向标记
-        let (from_id, to_id, link_reverse) = if p.from_id > p.to_id {
-            (p.to_id, p.from_id, true)
+        let (from_id, to_id, link_reverse) = if src_from > src_to {
+            (src_to, src_from, true)
         } else {
-            (p.from_id, p.to_id, false)
+            (src_from, src_to, false)
         };
-        let key = pair_key(p.from_id, p.to_id);
+        let key = pair_key(src_from, src_to);
         // 业务默认值：path = []（客户端缺省路径时落空数组而非 NULL）
         let path_json = Some(
             p.path
@@ -343,7 +369,7 @@ pub async fn do_link(
             pending[i].from_id = from_id;
             pending[i].to_id = to_id;
             pending[i].link_reverse = link_reverse;
-            pending[i].link_action = p.link_action;
+            pending[i].link_action = stored_link_action(p.link_action.clone());
             pending[i].path = path_json;
         } else {
             index.insert(key, pending.len());
@@ -352,7 +378,7 @@ pub async fn do_link(
                 from_id,
                 to_id,
                 link_reverse,
-                link_action: p.link_action,
+                link_action: stored_link_action(p.link_action.clone()),
                 path: path_json,
                 del: false,
             });
@@ -374,15 +400,14 @@ pub async fn do_link(
             }
             continue;
         }
-        let action = pl.link_action.unwrap_or(MarkerLinkageLinkAction::Trigger);
         if let Some(m) = pl.existing {
             let mut am: linkage_model::ActiveModel = m.into();
-            // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+            // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(auth.info.id));
             am.group_id = Set(group_id.clone());
             am.from_id = Set(pl.from_id);
             am.to_id = Set(pl.to_id);
-            am.link_action = Set(action);
+            am.link_action = Set(pl.link_action);
             am.link_reverse = Set(pl.link_reverse);
             am.path = Set(pl.path);
             // 复活已软删的关联行：update_safety 固定 del_flag=NotSet（防误复活），
@@ -404,10 +429,10 @@ pub async fn do_link(
                 group_id: Set(group_id.clone()),
                 from_id: Set(pl.from_id),
                 to_id: Set(pl.to_id),
-                link_action: Set(action),
+                link_action: Set(pl.link_action),
                 link_reverse: Set(pl.link_reverse),
                 path: Set(pl.path),
-                // 业务默认值：extra = {}
+                // extra：Java 不设值，落列默认 `'{}'`；这里显式写同一个值。
                 extra: Set(Some(serde_json::json!({}))),
             };
             active.insert(&txn).await?;
@@ -512,13 +537,18 @@ pub(crate) fn build_linkage_graph(vos: &[MarkerLinkVO]) -> BTreeMap<String, serd
     // 1. 有效过滤 + 按 (group, action) 分组（Java getGraphSearchMap）
     let mut search: BTreeMap<(String, String), Vec<&MarkerLinkVO>> = BTreeMap::new();
     for vo in vos {
-        let Some(group_id) = vo.group_id.as_ref().filter(|g| !g.is_empty()) else {
+        // Java `StrUtil.isBlank`：纯空白同样视为无组号。
+        let Some(group_id) = vo.group_id.as_ref().filter(|g| !g.trim().is_empty()) else {
             continue;
         };
         if vo.from_id <= 0 || vo.to_id <= 0 {
             continue;
         }
-        let Some(action) = vo.link_action else {
+        let Some(action) = vo
+            .link_action
+            .as_deref()
+            .and_then(MarkerLinkageLinkAction::parse)
+        else {
             continue;
         };
         search
@@ -528,10 +558,12 @@ pub(crate) fn build_linkage_graph(vos: &[MarkerLinkVO]) -> BTreeMap<String, serd
     }
 
     // 2-3. 聚合 + 行为分组（Java accumulateGraphData + groupGraphData）
+    // 全响应共享递增序号，避免同组不同 action 的 relationId 碰撞互相覆盖；
+    // 不用随机 UUID，以保证 `/api/marker_link_doc/all_graph_bin` 的 MD5 确定可复现。
     let mut grouped: Vec<(String, String, Vec<AccCache>)> = Vec::new();
+    let mut seq: u64 = 0;
     for ((group_id, action), list) in &search {
         let mut caches: Vec<AccCache> = Vec::new();
-        let mut seq: u64 = 0;
         for vo in list {
             let link_ref = (vo.from_id, vo.to_id, vo.id);
             let cache = match action.as_str() {
@@ -668,9 +700,14 @@ pub(crate) fn build_linkage_graph(vos: &[MarkerLinkVO]) -> BTreeMap<String, serd
 
 /// Java `MarkerLinkageGraphGrouper.groupByTriggers`：起点集合（排序哈希）相同
 /// 的缓存合并为一个。
+///
+/// 输出保持缓存首次出现的顺序（即 `cache_id` 的序号顺序）。不能收进
+/// `HashMap` 再 `into_values()`：其迭代顺序每个进程都不同，会让
+/// `relations[markerId].relationId` 列表与归档 MD5 随重启漂移。
 fn group_by_triggers(caches: Vec<AccCache>) -> Vec<AccCache> {
-    let mut key_map: HashMap<String, String> = HashMap::new();
-    let mut cache_map: HashMap<String, AccCache> = HashMap::new();
+    // 起点集合哈希 → 合并后缓存在 `merged` 里的下标
+    let mut key_map: HashMap<String, usize> = HashMap::new();
+    let mut merged: Vec<AccCache> = Vec::new();
     for cache in caches {
         let mut from_ids: Vec<i64> = cache
             .links
@@ -688,13 +725,16 @@ fn group_by_triggers(caches: Vec<AccCache>) -> Vec<AccCache> {
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let canonical = key_map
-            .get(&hash)
-            .cloned()
-            .unwrap_or_else(|| cache.cache_id.clone());
-        let entry = cache_map
-            .entry(canonical.clone())
-            .or_insert_with(|| AccCache::new(canonical.clone()));
+        let pos = match key_map.get(&hash) {
+            Some(pos) => *pos,
+            None => {
+                // 首次出现的 cache_id 成为合并后的规范 id
+                merged.push(AccCache::new(cache.cache_id.clone()));
+                key_map.insert(hash, merged.len() - 1);
+                merged.len() - 1
+            },
+        };
+        let entry = &mut merged[pos];
         for link in cache.links {
             if !entry.links.contains(&link) {
                 entry.links.push(link);
@@ -705,9 +745,8 @@ fn group_by_triggers(caches: Vec<AccCache>) -> Vec<AccCache> {
                 entry.paths.push(path);
             }
         }
-        key_map.insert(hash, canonical);
     }
-    cache_map.into_values().collect()
+    merged
 }
 
 /// 组装中的 GraphVo（Java `GraphDto`）。
@@ -854,13 +893,17 @@ pub async fn do_delete(
     let affected: HashSet<i64> = markers.iter().copied().collect();
     assert_markers_visible(pg, &auth, &affected).await?;
 
+    // Java `deleteMarkerLinkage` 是 `@Transactional`（单条 `deleteByIds`）：整组 /
+    // 整批关联一起软删，中途数据库错误不会留下删了一半的组。
+    let txn = pg.begin().await?;
     for item in rows {
         let mut am: linkage_model::ActiveModel = item.into();
         am.del_flag = Set(true);
         // 审计字段：软删也是修改，设置 update 组
         am.updater_id = Set(Some(auth.info.id));
-        linkage_model::Entity::delete_safety(am)?.exec(pg).await?;
+        linkage_model::Entity::delete_safety(am)?.exec(&txn).await?;
     }
+    txn.commit().await?;
     super::binary_doc::invalidate_doc_cache(db).await;
     super::super::ws::ws_broadcast(
         "MarkerLinkageDeleted",
@@ -899,16 +942,70 @@ mod tests {
         MarkerLinkVO {
             version: 0,
             id,
+            updater_id: None,
+            update_time: None,
             group_id: Some(group.into()),
             from_id: from,
             to_id: to,
-            link_action: Some(action),
+            link_action: Some(action_str(action)),
             link_reverse: Some(false),
             path: None,
-            creator_id: None,
-            updater_id: None,
-            update_time: None,
+            extra: None,
         }
+    }
+
+    /// Java `StrUtil.blankToDefault(linkAction, "")`：缺省 / null / 空白一律存
+    /// 空串（绝不落 NULL），非空白原样保留、不做 trim。
+    #[test]
+    fn stored_link_action_never_stores_null_or_blank() {
+        assert_eq!(stored_link_action(None).as_deref(), Some(""));
+        assert_eq!(stored_link_action(Some(String::new())).as_deref(), Some(""));
+        assert_eq!(stored_link_action(Some("  \t".into())).as_deref(), Some(""));
+        assert_eq!(
+            stored_link_action(Some(" TRIGGER ".into())).as_deref(),
+            Some(" TRIGGER ")
+        );
+    }
+
+    #[test]
+    fn graph_skips_unknown_blank_and_null_link_actions() {
+        let mut unknown = vo("g", 1, 100, 200, MarkerLinkageLinkAction::Trigger);
+        unknown.link_action = Some("LINE".into());
+        let mut blank = vo("g", 2, 100, 201, MarkerLinkageLinkAction::Trigger);
+        blank.link_action = Some(String::new());
+        let mut none = vo("g", 3, 100, 202, MarkerLinkageLinkAction::Trigger);
+        none.link_action = None;
+        let valid = vo("g", 4, 100, 203, MarkerLinkageLinkAction::Trigger);
+
+        let graph = build_linkage_graph(&[unknown, blank, none, valid]);
+        assert!(graph.contains_key("g"));
+        // 仅 valid 一条边进入图数据，未知/空白/NULL 全部按 Java LinkActionEnum.find == null 跳过
+        let g = &graph["g"];
+        let relations = g.get("relations").unwrap();
+        assert_eq!(relations.get("100").unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(relations.get("203").unwrap().as_array().unwrap().len(), 1);
+        assert!(relations.get("200").is_none());
+        assert!(relations.get("201").is_none());
+        assert!(relations.get("202").is_none());
+    }
+
+    #[test]
+    fn marker_linkage_serde_roundtrips_unknown_and_omitted_link_action() {
+        let unknown: MarkerLinkage =
+            serde_json::from_str(r#"{"fromId":1,"toId":2,"linkAction":"LINE"}"#)
+                .expect("unknown linkAction deserializes");
+        assert_eq!(unknown.link_action.as_deref(), Some("LINE"));
+        let re = serde_json::to_value(&unknown).unwrap();
+        assert_eq!(re["linkAction"], serde_json::json!("LINE"));
+
+        let omitted: MarkerLinkage =
+            serde_json::from_str(r#"{"fromId":1,"toId":2}"#).expect("omitted linkAction");
+        assert_eq!(omitted.link_action, None);
+
+        let explicit_null: MarkerLinkage =
+            serde_json::from_str(r#"{"fromId":1,"toId":2,"linkAction":null}"#)
+                .expect("null linkAction");
+        assert_eq!(explicit_null.link_action, None);
     }
 
     #[test]
@@ -965,6 +1062,56 @@ mod tests {
         assert_eq!(group.len(), 2);
     }
 
+    /// 同一关联组内存在多种 linkAction 时，每个 relation 必须拿到全响应唯一的 id，
+    /// 不能按 (group, action) 重置序号导致 relRefs 互相覆盖塌缩成 c1。
+    #[test]
+    fn graph_same_group_multiple_actions_have_distinct_relation_ids() {
+        let vos = vec![
+            vo("g", 1, 100, 200, MarkerLinkageLinkAction::Trigger),
+            vo("g", 2, 100, 300, MarkerLinkageLinkAction::Related),
+            vo("g", 3, 100, 400, MarkerLinkageLinkAction::Directed),
+            vo("g2", 4, 500, 600, MarkerLinkageLinkAction::Trigger),
+        ];
+        let graphs = build_linkage_graph(&vos);
+        let g = &graphs["g"];
+        let rel_refs = g.get("relRefs").unwrap().as_object().unwrap();
+        assert_eq!(
+            rel_refs.len(),
+            3,
+            "three distinct actions must produce 3 relRefs"
+        );
+
+        let mut types: Vec<&str> = rel_refs
+            .values()
+            .filter_map(|v| v.get("type").and_then(|t| t.as_str()))
+            .collect();
+        types.sort_unstable();
+        assert_eq!(types, vec!["DIRECTED", "RELATED", "TRIGGER"]);
+
+        let rels_100: Vec<&str> = g["relations"]["100"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(rels_100.len(), 3);
+        let unique_100: std::collections::HashSet<&str> = rels_100.iter().copied().collect();
+        assert_eq!(
+            unique_100.len(),
+            3,
+            "marker 100 must reference 3 distinct relation ids"
+        );
+
+        // 跨组也不应复用相同 relationId
+        let g2_refs = graphs["g2"].get("relRefs").unwrap().as_object().unwrap();
+        for k in g2_refs.keys() {
+            assert!(
+                !rel_refs.contains_key(k),
+                "relation id {k} collided across groups"
+            );
+        }
+    }
+
     #[test]
     fn graph_trigger_all_merges_by_shared_target_then_from_set() {
         let vos = vec![
@@ -986,5 +1133,67 @@ mod tests {
             merged.contains(&2),
             "merged cache holds 2 triggers: {merged:?}"
         );
+    }
+
+    fn link(body: serde_json::Value) -> MarkerLinkage {
+        serde_json::from_value(body).expect("link body must parse")
+    }
+
+    fn business_message(err: anyhow::Error) -> String {
+        match err.downcast_ref::<DomainError>() {
+            Some(DomainError::Business(message)) => message.clone(),
+            _ => panic!("expected a business error, got {err:?}"),
+        }
+    }
+
+    /// Java checkLinkList：端点缺省 / null / <= 0 都是「无效的关联节点ID」
+    /// （HTTP 200 + 文案，而不是反序列化 400）；自关联单独一条文案。
+    #[test]
+    fn check_link_list_rejects_missing_and_non_positive_endpoints() {
+        // fromId / toId 缺省（请求体里根本没带端点）
+        assert_eq!(
+            business_message(check_link_list(&[link(serde_json::json!({}))]).unwrap_err()),
+            "无效的关联节点ID"
+        );
+        // 显式 null
+        assert_eq!(
+            business_message(
+                check_link_list(&[link(serde_json::json!({"fromId": null, "toId": 5}))])
+                    .unwrap_err()
+            ),
+            "无效的关联节点ID"
+        );
+        // 0 / 负数
+        for (from, to) in [(0, 5), (5, 0), (-1, 5), (5, -3)] {
+            assert_eq!(
+                business_message(
+                    check_link_list(&[link(serde_json::json!({"fromId": from, "toId": to}))])
+                        .unwrap_err()
+                ),
+                "无效的关联节点ID",
+                "from={from} to={to}"
+            );
+        }
+        assert_eq!(
+            business_message(
+                check_link_list(&[link(serde_json::json!({"fromId": 9, "toId": 9}))]).unwrap_err()
+            ),
+            "不能将点位关联到自身"
+        );
+        assert_eq!(
+            business_message(check_link_list(&[]).unwrap_err()),
+            "关联数据不可为空"
+        );
+    }
+
+    /// 端点校验通过后按入参顺序返回 (fromId, toId)，数字字符串按 Jackson
+    /// 语义强制转换；未知字段（groupId / extra）被忽略。
+    #[test]
+    fn check_link_list_returns_endpoints_in_order() {
+        let payload = [
+            link(serde_json::json!({"fromId": "12", "toId": 7.0, "groupId": "g"})),
+            link(serde_json::json!({"fromId": 30, "toId": 12, "extra": {"k": 1}})),
+        ];
+        assert_eq!(check_link_list(&payload).unwrap(), vec![(12, 7), (30, 12)]);
     }
 }
