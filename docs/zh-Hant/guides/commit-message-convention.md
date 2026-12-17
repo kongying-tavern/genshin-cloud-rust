@@ -46,11 +46,14 @@
 ## 安裝與跳過
 
 ```bash
-just hooks                                  # 安裝 / 重裝 commit-msg 鉤子
-CELESTIA_COMMIT_MSG_SKIP=1 git commit -m "..."  # 單次跳過校驗（僅緊急情況）
-just commit-msg-lint <file>                 # 手動校驗某個 commit-msg 文件
+just hooks                                       # 安裝 / 重裝 commit-msg 鉤子
+CELESTIA_COMMIT_MSG_SKIP=1 git commit -m "..."   # 單次跳過校驗（僅緊急情況）
+celestia-devtools commit-msg-lint check          # 本地自查提交主題
 ```
 
-> `CELESTIA_COMMIT_MSG_SKIP=1` 僅跳過本次校驗，不應作爲常規手段。規範的
-> gitmoji subject 才是正確做法。主分支強制 squash 合併，因此歷史中每個提交
-> 都應是一個完整、自洽的 gitmoji 變更。
+> `CELESTIA_COMMIT_MSG_SKIP=1` 僅跳過本次校驗，不應作為常規手段。倉庫內的
+> `.github/workflows/commit-msg-lint.yml` 與
+> `.github/workflows/pr-title-check.yml` 自 2026-11-06 觸發策略起僅在手動
+> `workflow_dispatch` 時執行（PR 上不再自動觸發）；提交與 PR 標題規範由本地
+> 鉤子、評審與 squash 合併主題共同保障。主分支強制 squash 合併，歷史中每個
+> 提交都應是一個完整、自洽的 gitmoji 變更。

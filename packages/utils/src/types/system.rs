@@ -5,29 +5,26 @@ use sea_orm::{FromJsonQueryResult, prelude::*};
 
 use super::HiddenFlag;
 
+/// 本仓库写入 `sys_action_log.action` 的动作名。列本身是自由字符串（Java 实体
+/// `String action`，共享库里还有其它系统写入的 `DSP_ISSUE` 等），模型不再用这个
+/// 枚举解码；它只作为「登录日志写什么值」的单一事实源。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::None)")]
 pub enum SystemActionLogAction {
     /// 登录
+    #[serde(rename = "LOGIN")]
     #[sea_orm(string_value = "LOGIN")]
     Login,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, FromJsonQueryResult)]
-#[serde(rename_all = "camelCase")]
-pub struct SysActionLogExtra {
-    pub access_paths: Vec<AccessPolicyItem>,
-}
+/// `sys_action_log.extra_data` 按**任意 JSON 对象**解码（Java
+/// `SysActionLog.extraData` 是 `Map<String, Object>`，任何对象都能读、列表接口
+/// 原样回显全部键）。Java 登录日志写入的形态是
+/// `{"accessPaths":[{policy, passed}]}`（`AccessPathVo` 两个字段），本仓库写
+/// 登录日志时沿用该形态，见 `functions/system/oauth.rs` 的 `record_login_log`。
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, FromJsonQueryResult)]
 pub struct AccessPolicyList(pub Vec<AccessPolicyItemEnum>);
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, FromJsonQueryResult)]
-#[serde(rename_all = "camelCase")]
-pub struct AccessPolicyItem {
-    pub passed: bool,
-    pub policy: AccessPolicyItemEnum,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, EnumIter, AsRefStr, EnumString, Display)]
 pub enum AccessPolicyItemEnum {
@@ -98,76 +95,6 @@ impl<'de> Deserialize<'de> for AccessPolicyItemEnum {
             ))),
         }
     }
-}
-
-/// Sort keys for the user list. The serde renames are the **wire contract**
-/// ("createTime+", "createTime-", "id+", "id-", "nickname+", "nickname-") —
-/// the business layer matches the enum variants directly, so renaming a
-/// variant is a compile error instead of a silently-ignored sort key.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, EnumIter)]
-pub enum UserSort {
-    #[serde(rename = "createTime+")]
-    CreateTime,
-    #[serde(rename = "createTime-")]
-    CreateTimeReverse,
-    #[serde(rename = "id+")]
-    Id,
-    #[serde(rename = "id-")]
-    IdReverse,
-    #[serde(rename = "nickname+")]
-    Nickname,
-    #[serde(rename = "nickname-")]
-    NicknameReverse,
-}
-
-/// Sort keys for the user device list（wire 契约与 UserSort 一致：字段+ 升序 / 字段- 降序）。
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, EnumIter)]
-pub enum DeviceSort {
-    #[serde(rename = "deviceId+")]
-    DeviceId,
-    #[serde(rename = "deviceId-")]
-    DeviceIdReverse,
-    #[serde(rename = "id+")]
-    Id,
-    #[serde(rename = "id-")]
-    IdReverse,
-    #[serde(rename = "ipv4+")]
-    Ipv4,
-    #[serde(rename = "ipv4-")]
-    Ipv4Reverse,
-    #[serde(rename = "lastLoginTime+")]
-    LastLoginTime,
-    #[serde(rename = "lastLoginTime-")]
-    LastLoginTimeReverse,
-    #[serde(rename = "status+")]
-    Status,
-    #[serde(rename = "status-")]
-    StatusReverse,
-    #[serde(rename = "updateTime+")]
-    UpdateTime,
-    #[serde(rename = "updateTime-")]
-    UpdateTimeReverse,
-}
-
-/// Sort keys for the user invitation list（wire 契约：createTime± / id± / updateTime± / username±）。
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, EnumIter)]
-pub enum InvitationSort {
-    #[serde(rename = "createTime+")]
-    CreateTime,
-    #[serde(rename = "createTime-")]
-    CreateTimeReverse,
-    #[serde(rename = "id+")]
-    Id,
-    #[serde(rename = "id-")]
-    IdReverse,
-    #[serde(rename = "updateTime+")]
-    UpdateTime,
-    #[serde(rename = "updateTime-")]
-    UpdateTimeReverse,
-    #[serde(rename = "username+")]
-    Username,
-    #[serde(rename = "username-")]
-    UsernameReverse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, EnumIter, DeriveActiveEnum)]

@@ -1,5 +1,5 @@
 //! Wire-format compatibility tests against the **real database data shapes**
-//! (see the audit report `db_audit.md`: ddns.minemc.top:13070/genshin_map).
+//! (see the audit report `db_audit.md`: the Java-era `genshin_map` database).
 //!
 //! These are pure ser/de unit tests — no DB, no tokio. Every sample constant
 //! is an inline copy of a shape observed in production rows, so the suite
@@ -61,7 +61,7 @@ fn area_add_request_without_is_final_parses() {
     });
     let req: AreaAddRequest =
         serde_json::from_value(body).expect("area add body without isFinal must parse");
-    assert_eq!(req.parent_id, -1);
+    assert_eq!(req.parent_id, Some(-1));
     assert_eq!(
         req.is_final, None,
         "isFinal is server-computed, not required"
@@ -143,7 +143,6 @@ fn history_content_snapshot_passthrough() {
         update_time: None,
         creator_id: Some(46),
         updater_id: None,
-        del_flag: false,
         md5: Some("0123456789abcdef0123456789abcdef".into()),
         ipv4: None,
         t_id: 49232,
@@ -167,6 +166,31 @@ fn history_content_snapshot_passthrough() {
     assert_eq!(json["tid"], 49232, "t_id serializes as `tid`");
     assert_eq!(json["type"], 4, "historyType serializes as numeric `type`");
     assert_eq!(json["editType"], 2);
+    // Java `HistoryVo` field set — no `delFlag` on the wire.
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "content",
+            "createTime",
+            "creatorId",
+            "editType",
+            "id",
+            "ipv4",
+            "md5",
+            "tid",
+            "type",
+            "updateTime",
+            "updaterId",
+            "version",
+        ]
+    );
 
     let back: HistoryItemVO = serde_json::from_value(json).expect("deserialize HistoryItemVO");
     assert_eq!(back.content, SNAPSHOT);
@@ -189,7 +213,6 @@ fn marker_position_verbatim_string() {
         update_time: None,
         creator_id: None,
         updater_id: None,
-        del_flag: false,
         marker_stamp: None,
         marker_title: Some("风滚草".into()),
         position: "-7507.75,2244.25".into(),
@@ -204,7 +227,6 @@ fn marker_position_verbatim_string() {
         item_list: vec![MarkerItemLinkVo {
             item_id: 2992,
             count: 1,
-            icon_tag: None,
             icon_id: 0,
         }],
         linkage_id: None,
@@ -242,13 +264,16 @@ fn notice_channel_array_wire() {
     let vo = NoticeVO {
         version: 0,
         id: 6,
-        create_time: 0.0,
+        create_time: None,
         update_time: None,
         creator_id: None,
         updater_id: None,
         title: "待生效公告".into(),
         content: Some("<p>你好世界</p>".into()),
-        channels: vec![NoticeChannel::Dashboard, NoticeChannel::Common],
+        channels: vec![
+            NoticeChannel::from("DASHBOARD"),
+            NoticeChannel::from("COMMON"),
+        ],
         sort_index: 10,
         valid_time_start: None,
         valid_time_end: None,
@@ -274,7 +299,10 @@ fn notice_channel_array_wire() {
     let back: NoticeVO = serde_json::from_value(json).expect("deserialize NoticeVO");
     assert_eq!(
         back.channels,
-        vec![NoticeChannel::Dashboard, NoticeChannel::Common]
+        vec![
+            NoticeChannel::from("DASHBOARD"),
+            NoticeChannel::from("COMMON")
+        ]
     );
 }
 
@@ -310,7 +338,6 @@ fn marker_linkage_link_action_uppercase() {
     let link = serde_json::json!({
         "version": 0,
         "id": 7,
-        "creatorId": null,
         "updaterId": null,
         "updateTime": null,
         "groupId": "851168d7d77d434e93881e504f2a4df1",
@@ -318,15 +345,26 @@ fn marker_linkage_link_action_uppercase() {
         "toId": 71244,
         "linkAction": "TRIGGER_ALL",
         "linkReverse": true,
-        "path": []
+        "path": [],
+        "extra": null
     });
     let vo: MarkerLinkVO = serde_json::from_value(link).expect("MarkerLinkVO deserializes");
-    assert_eq!(vo.link_action, Some(MarkerLinkageLinkAction::TriggerAll));
+    assert_eq!(vo.link_action.as_deref(), Some("TRIGGER_ALL"));
     assert_eq!(vo.from_id, 71243);
     assert_eq!(vo.to_id, 71244);
     assert_eq!(
         vo.group_id.as_deref(),
         Some("851168d7d77d434e93881e504f2a4df1")
+    );
+    assert_eq!(vo.extra, None);
+    let re = serde_json::to_value(&vo).expect("MarkerLinkVO serializes");
+    assert!(
+        re.get("extra").is_some_and(serde_json::Value::is_null),
+        "MarkerLinkVO without extra must serialize \"extra\": null"
+    );
+    assert!(
+        re.get("creatorId").is_none(),
+        "Java MarkerLinkageVo has no creatorId field"
     );
 }
 
@@ -552,7 +590,10 @@ fn notice_valid_time_parse() {
         req_iso.valid_time_start.as_ref().expect("some").is_string(),
         "ISO string stays a JSON string"
     );
-    assert_eq!(req_iso.sort_index, 0, "missing sortIndex defaults to 0");
+    assert_eq!(
+        req_iso.sort_index, None,
+        "missing sortIndex deserializes as None; do_add_notice defaults it to 0"
+    );
 
     // Both forms denote the same instant through the documented parse logic.
     let now = chrono::Utc::now().naive_utc();
@@ -693,7 +734,6 @@ fn marker_extra_underground() {
         update_time: None,
         creator_id: None,
         updater_id: None,
-        del_flag: false,
         marker_stamp: None,
         marker_title: Some("风滚草".into()),
         position: "-7507.75,2244.25".into(),
@@ -708,7 +748,6 @@ fn marker_extra_underground() {
         item_list: vec![MarkerItemLinkVo {
             item_id: 2992,
             count: 1,
-            icon_tag: None,
             icon_id: 0,
         }],
         linkage_id: None,

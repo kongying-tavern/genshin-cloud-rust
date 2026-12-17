@@ -15,7 +15,7 @@ migration, so they can run against the same database.
 | ORM | [`sea-orm`](https://crates.io/crates/sea-orm) 2.0 (RC) over PostgreSQL via `sqlx` |
 | Cache | [`redis`](https://crates.io/crates/redis) 1.x (tokio runtime) |
 | Object storage | [`minio`](https://crates.io/crates/minio) 0.4 (S3-compatible) |
-| Auth | [`jsonwebtoken`](https://crates.io/crates/jsonwebtoken) 10 + [`bcrypt`](https://crates.io/crates/bcrypt) 0.19 |
+| Auth | [`jsonwebtoken`](https://crates.io/crates/jsonwebtoken) 12 + [`bcrypt`](https://crates.io/crates/bcrypt) 0.19 |
 | Runtime | [`tokio`](https://crates.io/crates/tokio) 1.x (multi-thread) |
 | Logging | [`tracing`](https://crates.io/crates/tracing) + `tracing-subscriber`, `env_logger` shim |
 | TLS | `rustls` 0.23 with the `ring` provider only (no `aws-lc-rs` / `aws-lc-sys`) |
@@ -46,10 +46,11 @@ DB_PASSWORD=genshin_map
 packages/
   utils/      # shared utilities, DTO/VO types, SafeEntityTrait, jwt/bcrypt
   database/   # sea-orm entities + the DB_CONN (Postgres + Redis + MinIO) map
+  migration/  # sea-orm database migrations (_migration; depends on database)
   functions/  # business logic (functions/api/<domain>.rs, functions/system/*)
   router/     # axum routes & middlewares, the _router binary entry point
 tests/
-  rust/tests/<domain>/   # per-domain smoke tests (no DB connection needed)
+  rust/tests/ # unit, contract, smoke & real-DB integration tests
 ```
 
 Dependencies flow strictly downward: `router → functions → database → utils`.

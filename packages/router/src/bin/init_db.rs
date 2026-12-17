@@ -39,6 +39,11 @@
 //! `scripts/init_db.py` wraps this for the e2e/dev workflow (透传本 bin 的
 //! 全部参数，含 `--check`).
 
+// 本文件同时被 `lib.rs` 以 `bin_init_db` 模块引入（迁移链测试与 `--check`
+// 共用同一份漂移比对）。经库路径编译时 `main` / 播种入口没有调用方，因此
+// 对它们单独放行 `dead_code`，而不是把 CLI 逻辑拆成两个文件。
+#![allow(dead_code)]
+
 use anyhow::{Context, Result, bail};
 
 use sea_orm::{
@@ -76,6 +81,26 @@ macro_rules! check_drift {
     }};
 }
 
+/// `--check` 的逐表比对：由 [`check_drift`] 展开，包一层供 [`check`] 调用
+///（本文件同时是 `_router` 的 `bin_init_db` 库模块，见 `lib.rs`）。
+pub async fn drift_report(
+    db: &sea_orm::DatabaseConnection,
+    schema: &str,
+) -> Result<Vec<TableDrift>> {
+    Ok(_migration::for_each_entity!(check_drift, db, schema))
+}
+
+/// `--check` 的完整判定：逐表列集合比对 + 约束 / 唯一索引 / 缺省值 / schema
+/// 索引 / varchar 长度。返回 `true` 表示存在漂移（调用方以退出码 1 阻断）。
+/// 迁移链测试复用同一实现（round-8 P3-10）：**链跑出来的 schema 必须通过
+/// 生产漂移检测**，而不是只通过一份测试自带的宽松断言。
+pub async fn check(db: &sea_orm::DatabaseConnection, schema: &str) -> Result<bool> {
+    let report = drift_report(db, schema).await?;
+    let has_missing = print_drift_report(&report);
+    let has_constraint_drift = check_schema_constraints(db, schema).await?;
+    Ok(has_missing || has_constraint_drift)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // CLI：无参数 = 现有行为（迁移 + 播种 dev admin）；--check = 漂移检测
@@ -103,9 +128,8 @@ async fn main() -> Result<()> {
     if check_mode {
         // 检测模式不播种 dev admin：检测是对目标库结构的只读判定，不应写
         // 业务数据；播种只在普通模式分支执行。
-        let report = _migration::for_each_entity!(check_drift, &db, schema.as_str());
-        let has_missing = print_drift_report(&report);
-        if has_missing {
+        let has_drift = check(&db, &schema).await?;
+        if has_drift {
             // 漂移是「检测结果」而非异常链：完整报告已打印到 stdout，再走
             // anyhow 只会把摘要重复打印一遍——直接以退出码表达部署阻断。
             std::process::exit(1);
@@ -163,36 +187,194 @@ async fn ensure_admin_account(db: &sea_orm::DatabaseConnection) -> Result<()> {
     .exec(db)
     .await?;
 
+    // 不回显口令（round-9 P3）：init_db 的输出会进 CI 日志、部署脚本日志与
+    // 运维复制粘贴的记录里，明文口令一旦落在这些地方就等同于泄漏。口令来自
+    // 调用者自己的环境变量，需要时它自己知道。
     println!(
-        "Seeded dev admin account: username={username} password={password} \
+        "Seeded dev admin account: username={username} password=<set from INIT_ADMIN_PASSWORD> \
          (dev only — override via INIT_ADMIN_USERNAME / INIT_ADMIN_PASSWORD)"
     );
     Ok(())
+}
+
+/// 约束 / 唯一索引基线检查：共享 Java schema 规范为 0 外键；上列业务唯一
+/// 索引必须存在（由 m20261215 迁移创建）。返回是否存在漂移。
+async fn check_schema_constraints(db: &sea_orm::DatabaseConnection, schema: &str) -> Result<bool> {
+    let fk_stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT conrelid::regclass::text AS table_name, conname \
+         FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace \
+         WHERE n.nspname = $1 AND c.contype = 'f' ORDER BY 1, 2",
+        [schema.into()],
+    );
+    let mut fks: Vec<(String, String)> = Vec::new();
+    for row in db.query_all_raw(fk_stmt).await? {
+        let table: String = row.try_get("", "table_name").unwrap_or_default();
+        let name: String = row.try_get("", "conname").unwrap_or_default();
+        fks.push((table, name));
+    }
+    let idx_stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT indexname FROM pg_indexes WHERE schemaname = $1",
+        [schema.into()],
+    );
+    let existing_indexes: BTreeSet<String> = db
+        .query_all_raw(idx_stmt)
+        .await?
+        .into_iter()
+        .filter_map(|row| row.try_get("", "indexname").ok())
+        .collect();
+    let missing: Vec<&str> = _migration::EXPECTED_UNIQUE_INDEXES
+        .iter()
+        .map(|(name, _, _)| *name)
+        .filter(|name| !existing_indexes.contains(*name))
+        .collect();
+    println!("── 约束 / 唯一索引检查 ──");
+    let mut drift = false;
+    if fks.is_empty() {
+        println!("  ok       外键约束：0 条（与共享 Java schema 一致）");
+    } else {
+        drift = true;
+        println!(
+            "  drift    发现 {} 条外键约束（共享 schema 规范为 0 条）：",
+            fks.len()
+        );
+        for (table, name) in &fks {
+            println!("      - {table}.{name}");
+        }
+    }
+    if missing.is_empty() {
+        println!(
+            "  ok       唯一索引：{} 条期望索引全部存在",
+            _migration::EXPECTED_UNIQUE_INDEXES.len()
+        );
+    } else {
+        drift = true;
+        println!("  missing  缺少 {} 个期望唯一索引：", missing.len());
+        for name in &missing {
+            println!("      - {name}");
+        }
+    }
+
+    // round-7 S-1/S-2/S-3：列缺省值 / schema 索引 / varchar 长度三项核对
+    //（清单来自 m20261215_000002_schema_parity，即共享 Java 库的权威形态）。
+    // 缺省值与长度是库「行为语义」的一部分：全新库缺了它们会与共享库在
+    // 同一批写入上走出不同结果（前者正是 S-1 的教训）。
+    let mut default_missing: Vec<String> = Vec::new();
+    let mut default_mismatch: Vec<String> = Vec::new();
+    for (table, column, expr) in _migration::EXPECTED_COLUMN_DEFAULTS {
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT column_default FROM information_schema.columns              WHERE table_schema = $1 AND table_name = $2 AND column_name = $3",
+            [schema.into(), (*table).into(), (*column).into()],
+        );
+        let current = db
+            .query_one_raw(stmt)
+            .await?
+            .and_then(|row| row.try_get::<Option<String>>("", "column_default").ok())
+            .flatten();
+        match current {
+            Some(actual) if actual.trim() == *expr => {},
+            Some(actual) => default_mismatch.push(format!(
+                "{table}.{column}: expected `{expr}`, got `{}`",
+                actual.trim()
+            )),
+            None => default_missing.push(format!("{table}.{column}")),
+        }
+    }
+    if default_missing.is_empty() && default_mismatch.is_empty() {
+        println!(
+            "  ok       列缺省值：{} 条全部在位",
+            _migration::EXPECTED_COLUMN_DEFAULTS.len()
+        );
+    } else {
+        drift = true;
+        if !default_missing.is_empty() {
+            println!("  missing  缺少 {} 条列缺省值：", default_missing.len());
+            for entry in &default_missing {
+                println!("      - {entry}");
+            }
+        }
+        for entry in &default_mismatch {
+            println!("  drift    列缺省值不符：{entry}");
+        }
+    }
+
+    let schema_indexes: Vec<&str> = _migration::EXPECTED_SCHEMA_INDEXES
+        .iter()
+        .map(|(name, _, _)| *name)
+        .filter(|name| !existing_indexes.contains(*name))
+        .collect();
+    if schema_indexes.is_empty() {
+        println!(
+            "  ok       schema 索引：{} 条全部存在",
+            _migration::EXPECTED_SCHEMA_INDEXES.len()
+        );
+    } else {
+        drift = true;
+        println!("  missing  缺少 {} 个 schema 索引：", schema_indexes.len());
+        for name in &schema_indexes {
+            println!("      - {name}");
+        }
+    }
+
+    let mut length_missing: Vec<String> = Vec::new();
+    let mut length_mismatch: Vec<String> = Vec::new();
+    for (table, column, len) in _migration::EXPECTED_VARCHAR_LENGTHS {
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT character_maximum_length AS len FROM information_schema.columns              WHERE table_schema = $1 AND table_name = $2 AND column_name = $3                AND data_type = 'character varying'",
+            [schema.into(), (*table).into(), (*column).into()],
+        );
+        let current = db
+            .query_one_raw(stmt)
+            .await?
+            .and_then(|row| row.try_get::<Option<i32>>("", "len").ok())
+            .flatten();
+        match current {
+            Some(actual) if actual == *len => {},
+            Some(actual) => length_mismatch.push(format!(
+                "{table}.{column}: expected varchar({len}), got varchar({actual})"
+            )),
+            None => length_missing.push(format!("{table}.{column}")),
+        }
+    }
+    if length_missing.is_empty() && length_mismatch.is_empty() {
+        println!(
+            "  ok       varchar 长度：{} 列全部在位",
+            _migration::EXPECTED_VARCHAR_LENGTHS.len()
+        );
+    } else {
+        drift = true;
+        if !length_missing.is_empty() {
+            println!("  missing  {} 列仍无长度上限：", length_missing.len());
+            for entry in &length_missing {
+                println!("      - {entry}");
+            }
+        }
+        for entry in &length_mismatch {
+            println!("  drift    varchar 长度不符：{entry}");
+        }
+    }
+    Ok(drift)
 }
 
 // ── 漂移检测（--check）────────────────────────────────────────────────────
 
 /// 单表的漂移比对结果。missing/extra 由两侧 BTreeSet 差集算出，天然有序：
 /// 同样的漂移两次运行输出完全一致，便于 CI 日志对比与回归追踪。
-struct TableDrift {
-    /// 实体路径文本（诊断定位用，如 `_database::models::marker::marker::Entity`）
-    entity: String,
-    /// 表名（与实体 `table_name` 同源）
-    table: String,
-    /// 实体声明、库中缺失 —— 硬失败面：sea-orm 的 SELECT 用实体列清单生成，
-    /// 缺列直接 SQL 报错，正是运行期 500 的来源
-    missing: Vec<String>,
-    /// 库中存在、实体未声明 —— 仅警告：SELECT 列清单来自实体，多余库列
-    /// 不破坏读取，只提示历史上发生过实体瘦身/手工改库
-    extra: Vec<String>,
-}
+///
+/// 供迁移链测试（`tests/rust/tests/migration_chain_test.rs`）复用：它对
+/// 临时 schema 跑完整条迁移链后，用同一套比对断言「链的结果与实体定义一致」
+///（round-8 P3-10）。
+use _utils::db_operations::TableDrift;
 
 /// 实体侧「表名 + 声明的全部列名」。列名取 sea-orm 为 `Column` 枚举生成的
 /// `IdenStatic::as_str`（变体名 → snake_case 的真实 DB 列名，支持
 /// `column_name` 属性覆盖）——与 `create_table_from_entity` 生成 DDL 用的是
 /// 同一个标识符来源，实体侧不可能出现「DDL 里没有的列」，比对基准因此与
-/// 建表路径严格同源。
-fn entity_columns<E: EntityTrait>(entity: E) -> (String, BTreeSet<String>) {
+/// 建表路径严格同源。迁移链测试与 `--check` 共用这一份实现（round-8 P3-10）。
+pub fn entity_columns<E: EntityTrait>(entity: E) -> (String, BTreeSet<String>) {
     (
         entity.table_name().to_owned(),
         E::Column::iter().map(|c| c.as_str().to_owned()).collect(),
@@ -203,7 +385,7 @@ fn entity_columns<E: EntityTrait>(entity: E) -> (String, BTreeSet<String>) {
 /// 参数，杜绝任何 SQL 拼接面。schema 名来自 `default_schema()`（已有 bare
 /// identifier 校验回退），表名即 `entity_columns` 的返回值——两侧比对的是
 /// 同一张表的同一套命名，不存在「实体叫 A、库里查 B」的错位。
-async fn db_columns(
+pub async fn db_columns(
     db: &sea_orm::DatabaseConnection,
     schema: &str,
     table: &str,
@@ -226,7 +408,7 @@ async fn db_columns(
 }
 
 /// 比对单个实体与库结构，产出该表的漂移结果。
-async fn check_entity_drift<E: EntityTrait>(
+pub async fn check_entity_drift<E: EntityTrait>(
     db: &sea_orm::DatabaseConnection,
     schema: &str,
     entity_label: String,

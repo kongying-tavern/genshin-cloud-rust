@@ -78,7 +78,10 @@ jobs:
         run: pip install git+https://github.com/celestia-island/celestia-devtools.git
 
       - name: Stage and check drift
+        # `init` stages the shared recipes first; `just fetch` is provided by
+        # the shared template it imports, so it cannot run before the staging.
         run: |
           set -euo pipefail
+          celestia-devtools init --no-hooks
           just fetch
           celestia-devtools init --check

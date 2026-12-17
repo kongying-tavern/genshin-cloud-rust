@@ -115,8 +115,15 @@ cargo patch，跑 cargo 会把 `[[patch.unused]]` 版本噪音写进 lock——�
 
 （路径 2：后端补 socket.io 端点、前端保持 socket.io-client），决策记录见
 `docs/{en,zh-Hans,zh-Hant}/designs/ws-frontend-contract.md` 文末
-「2026-10-23 决策」节。现存前端均不消费裸 `/ws` 端点，该端点与
-`WS_AUTH_REQUIRED` 逃生阀暂保留，待 socket.io 通道落地后再议去留。
+「2026-10-23 决策」节。2026-11-29 起通道默认挂在 Java 的上下文路径 `/ws`
+
+（`WS_SOCKETIO_PATH`），与裸端点 `GET /ws/{userId}` 按请求分流共存。现存前端均
+
+不消费裸 `/ws` 端点，该端点与 `WS_AUTH_REQUIRED` 逃生阀暂保留，待 socket.io
+
+通道在前端侧稳定后再议去留；前端跟进项仍是连接 query 附带 token（见
+
+ws-frontend-contract 的 2026-11-29 节）。
 
 1. **本文件的维护纪律**：完成的事项随下次例行清理 PR 移出本文件，只增
 
@@ -130,3 +137,23 @@ cargo patch，跑 cargo 会把 `[[patch.unused]]` 版本噪音写进 lock——�
    （未排期）。
 1. **发布/生产状态记录义务**：`deploy/README.md` 的「当前线上归属」小节须在
    每次正式部署或环境交接后由维护者登记；未登记视为发布/生产状态未定。
+
+1. **前端对齐测试须对着当前构建跑**：2026-11-13 的 Java → Rust 对齐报告
+
+（130 场景 / 805 项差异）取证自一个早于 2026-10-23 提交的旧部署，其中一部分
+
+差异在当时的 master 上已不存在。重新部署后再重跑对齐套件，以新结果为准；
+
+本仓库**有意偏离 Java** 的行为（access token 15 天有效期、refresh 轮换吊销旧
+
+token、WS 握手鉴权、JWKS 端点、不提供 route / punctuate 三域与
+
+`/v3/api-docs`、不复刻 Java 的 500 崩溃、`/oauth/token` 不下发会话 Cookie、
+
+无效令牌的 `WWW-Authenticate` 使用固定文案、拒绝删除仍被引用的图标）需要在
+
+前端侧登记豁免，而不是改回 Java 行为。图标引用守卫于 2026-12-02 经确认实现
+
+（规则与文案见 `docs/zh-Hans/guides/sync-with-java-roadmap.md`），对应对齐套件
+
+的 `invariant.icon.dangling-ref` 与 `cross-entity.test.ts` 用例。

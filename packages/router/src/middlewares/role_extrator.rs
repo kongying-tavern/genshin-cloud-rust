@@ -1,12 +1,12 @@
 use axum::{
     extract::FromRequestParts,
     http::{StatusCode, request::Parts},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 
 use _utils::{jwt::AuthInfo, types::SystemUserRole};
 
-use super::auth_extrator::ExtractAuthInfo;
+use super::auth_extrator::{ExtractAuthInfo, empty_response};
 
 /// Authorize the caller at (or above) `threshold`, mirroring the Java
 /// gateway's cumulative `authorities-filter` + `SecurityFilter` sort
@@ -19,13 +19,11 @@ async fn authorize<S: Send + Sync>(
 ) -> Result<AuthInfo, Box<Response>> {
     let ExtractAuthInfo(auth) = ExtractAuthInfo::from_request_parts(parts, state).await?;
     if (auth.info.role_id as i32) > (threshold as i32) {
-        // 403 与 auth_extrator 的 401 形状对齐：JSON R 包装（而非纯文本），
-        // 前端可用同一套解析读取 errorStatus/message。
-        return Err(
-            crate::routes::status_error(StatusCode::FORBIDDEN.as_u16(), "Forbidden")
-                .into_response()
-                .into(),
-        );
+        // 角色/权限不足：空体 403（Java 网关 `SecurityFilter` 的
+        // `response.setComplete()` 形态，无 body、无 Content-Type），与
+        // auth_extrator 的缺失凭据 403 同一形状。业务层的权限拒绝
+        // （`DomainError::Forbidden` → R 包装）不走这里。
+        return Err(empty_response(StatusCode::FORBIDDEN).into());
     }
     Ok(auth)
 }
@@ -48,14 +46,35 @@ where
     }
 }
 
+/// Map-user-and-above extractor：Java 网关矩阵划给 MAP_USER（角色 4）及以上的
+/// 路径（`bootstrap.yml` authorities-filter 的 MAP_USER 组）——
+/// `/system/role/list`、`/system/user/info/**`、`/system/user/update`、
+/// `/system/user/update_password`、`/system/archive/**`、`/api/history/get/**`。
+///
+/// VISITOR（角色 5）与匿名（client_credentials）身份在这里都被空体 403 拒绝：
+/// 匿名 VO 的 `role_id` 就是 VISITOR（`anonymous_vo`），而 Java 侧实测两种身份
+/// 访问这些路径同为 403（`SecurityFilter` 的 sort 比较：5 > MAP_USER 的门槛 4，
+/// 配置里没有任何条目匹配）。函数层的 `require_non_anonymous` 保留作纵深防御。
+pub struct ExtractMapUser(pub AuthInfo);
+
+impl<S> FromRequestParts<S> for ExtractMapUser
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        authorize(parts, state, SystemUserRole::MapUser)
+            .await
+            .map(Self)
+            .map_err(|boxed| *boxed)
+    }
+}
+
 /// Map-manager-and-above extractor (base-data writes: `area` / `icon` /
 /// `icon_type` / `item` / `item_type` / `item_common` / `tag*` in the Java
-/// matrix).
-///
-/// History is **not** in this group: the Java matrix gates
-/// `/api/history/get/**` at MAP_USER level (logged-in users, no anonymous
-/// visitors) — this repo enforces that at the function layer via
-/// `require_non_anonymous`, not with this extractor.
+/// matrix，公告增删改按线上 Nacos 配置同样归 MAP_MANAGER —— 本仓库的
+/// `bootstrap.yml` 缺 `/api/notice/**` 条目，与线上配置已漂移).
 pub struct ExtractManager(pub AuthInfo);
 
 impl<S> FromRequestParts<S> for ExtractManager

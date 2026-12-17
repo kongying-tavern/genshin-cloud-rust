@@ -65,10 +65,10 @@ The grouping rules live in the per-domain files and mirror the Java
 Markers are the largest dataset, so they get the most aggressive paging:
 
 ```text
-  all markers (find_safety)
+  all live markers with at least one valid item link (ascending by id; each itemList ascending by itemId)
         │
         ▼
-  group by hidden_flag            (BTreeMap<i32, …> → ascending flag order)
+  group by effective hidden_flag  (BTreeMap<i32, …> → ascending flag order, after item/area overrides)
         │
         ├── flag == Visible (0)  ──► split further: page_index = marker.id / 3000
         │                              each page → its own MD5
@@ -76,6 +76,15 @@ Markers are the largest dataset, so they get the most aggressive paging:
         └── flag  ∈ {Hidden, Beta, Suprise}
                                   ──► single page (index 0) → one MD5 for the whole flag
 ```
+
+> Parity note: Java's `CacheSplitterEnum.findSplitter(HiddenFlagEnum)` matches
+> by enum name (`TEST` vs `BETA`) and therefore silently drops the `Beta`
+> (flag 2) group on both `marker_doc` and `item_doc`. Rust deliberately exports
+> the `Beta` page (role-gated to `ADMIN` / `MAP_BETA`). Markers without any
+> live item links are excluded, markers are sorted by `id` ascending, and each
+> marker's `itemList` is sorted by `itemId` ascending (matching Java
+> `MarkerDaoImpl.getMarkerVoGroups`); `list_markers` and `list_diff_snapshot`
+> keep their own ordering semantics.
 
 Two non-obvious choices:
 
@@ -109,9 +118,13 @@ keeping each page's compressed size modest (a few hundred KB).
 
 ### Items (`item_doc.rs`)
 
-Items are grouped by `hidden_flag` only — each flag is a single page (index 0),
-no `id / 3000` split. Items are far less numerous than markers, so the extra
-paging is not worth it.
+Items are grouped by effective `hidden_flag` (after two-level area flag
+override) — each flag is a single page (index 0), no `id / 3000` split. Items
+are far less numerous than markers, so the extra paging is not worth it.
+Within each page, `typeIdList` is sorted ascending by `typeId`, and `count`
+sums only the buckets overridable by the group's flag (matching Java
+`ItemDaoImpl.getItemVoGroups`). As with `marker_doc`, Rust exports the `Beta`
+group rather than replicating Java's `CacheSplitterEnum` name-mismatch drop.
 
 ### Marker linkages (`marker_link_doc.rs`)
 
@@ -120,14 +133,20 @@ Linkages (the edges between markers — see
 variant**: the entire dataset is one GZIP blob, one MD5, no paging and no
 per-flag grouping. Two views are exposed:
 
-- **`list`** — the flat `Vec<MarkerLinkage>` array.
-- **`graph`** — an adjacency map `HashMap<marker_id, Vec<marker_id>>`
-
-precomputed server-side so the client does not have to rebuild it.
+- **`list`** — `{groupId: [MarkerLinkageVo]}` (with reverse and path coordinates
+  filled).
+- **`graph`** — `{groupId: GraphVo{relations, relRefs, pathRefs}}` precomputed
+  server-side so the client does not have to rebuild it. Relation IDs use a
+  deterministic, globally unique `c{seq}` counter across the whole response
+  (Java generates a random UUID per relation via `AccumulatorCache.newId()`),
+  so repeated exports of unchanged data always yield the same MD5.
 
 Icons (`icon_doc.rs`) and tags (`tag_doc.rs`) use the same single-blob shape:
 the whole set is one GZIP blob served by `all_bin_md5` / `all_bin`, with no
-paging and no grouping.
+paging and no grouping. `icon_doc` serializes the full 11-field Java `IconVo`
+schema (`version`, `id`, `creatorId`, `createTime`, `updaterId`, `updateTime`,
+`tag`, `typeIdList`, `url`, `urlVariants`, `description` — dropping the legacy
+`name` field).
 
 ## Two endpoints per domain
 
@@ -175,11 +194,19 @@ pages without re-scanning the database. Invalidation bumps a versioned epoch
 (`binmd5:epoch`), which makes every replica drop its stale copy at once; old
 keys simply age out of the TTL window.
 
-Invalidation is wired to the admin surface: `POST /app/trigger/update` and the
-`DELETE /api/cache/{item,marker,marker_link}` endpoints flush every cached
-page (in-process + Redis across replicas) and broadcast a purge event over the
-WebSocket layer. The remaining `/api/cache/*` sub-routes are honest no-ops
-until their domains grow a cache layer.
+Invalidation is wired to the admin surface: `POST /api/app/trigger/update` and
+the `DELETE /api/cache/{icon,item,marker,marker_link}` endpoints flush every
+cached page (in-process + Redis across replicas) and broadcast a purge event
+over the WebSocket layer. The remaining `/api/cache/*` sub-routes are honest
+no-ops until their domains grow a cache layer.
+
+Note on cross-backend MD5 stability: `serialize_compress_md5` sorts JSON keys
+alphabetically (like fastjson2), but emits explicit `"field": null` entries
+whereas Java's `JsonUtils.defaultWriteFeatures` omits `null` keys (no
+`WriteNulls`), and GZIP implementations / timestamp formats also differ.
+Archive MD5s are therefore deterministic and stable **within one
+implementation only** and must never be shared as cache keys across Java and
+Rust.
 
 - **Java** precomputes every page into Caffeine's `neverRefreshCacheManager`
 

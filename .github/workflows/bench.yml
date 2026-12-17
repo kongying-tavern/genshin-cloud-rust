@@ -46,6 +46,10 @@ jobs:
 
     env:
       GCS_TEST_DB: "1"
+      # 专用测试 schema（round-10 N-12）：`GCS_TEST_DB=1` 会触发测试库门禁，
+      # 要求 DB_SCHEMA 以 `gcs_test` / `migchain` 开头；缺省会回退 `genshin_map`
+      # 并被门禁断言拒绝（bench 直接 panic）。
+      DB_SCHEMA: gcs_test_bench
       DB_USERNAME: genshin_map
       DB_PASSWORD: genshin_map
       DB_DATABASE: genshin_map

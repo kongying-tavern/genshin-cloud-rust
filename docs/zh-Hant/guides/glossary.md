@@ -76,8 +76,8 @@
 | 安全實體 trait | `SafeEntityTrait`（`packages/utils/src/db_operations.rs`） | 統一提供 `find_safety`（過濾軟刪）/ `update_safety`（樂觀鎖）/ `delete_safety`（軟刪）的宏派生 |
 | 業務函數 | `do_*`（`packages/functions/src/functions/api/*.rs`） | 每個域對外暴露的異步業務函數，路由層薄封裝後調用 |
 | 鑑權信息 | `AuthInfo`（`packages/utils/src/jwt.rs`） | JWT 解出的用戶身份，路由層用 `ExtractAuthInfo` 中間件注入 |
-| 通用響應包裝 | `CommonResponse`（`packages/utils/src/models/wrapper.rs`） | 統一的 `{ code, data/msg }` 響應殼 |
-| 分頁包裝 | `Pagination`（`current` + `size`） | 列表查詢的通用分頁入參 |
+| 通用響應包裝 | `CommonResponse`（`packages/utils/src/models/wrapper.rs`） | Java `R<T>` 的同構信封 `{error, errorStatus, errorData, message, data, users, time}`：成功 `message` 恆為「成功」，`users` 為用戶精簡表（僅部分端點填充），見 [API 參考概覽](./api-reference.md#響應信封) |
+| 分頁包裝 | `Pagination`（`current` + `size`） | 列表查詢的通用分頁入參；缺省取第 1 頁 10 條（Java `PageSearchDto`） |
 | 二進制歸檔對象 | `BinaryMd5Vo { md5, time }` | 歸檔清單的單條目，`md5` 是壓縮字節指紋，`time` 是生成時間 |
 | 冷啓動 | cold start | 客戶端首次加載，需下載全部點位 / 物品數據 |
 | 增量同步 | incremental sync | 客戶端比對 MD5 列表，僅獲取變更的數據頁 |

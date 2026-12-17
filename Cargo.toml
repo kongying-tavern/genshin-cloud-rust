@@ -14,7 +14,7 @@ panic = "abort"
 authors = ["langyo <langyo.china@gmail.com>"]
 publish = false
 
-version = "0.2.3"
+version = "0.6.6"
 edition = "2024"
 # Declared MSRV — verified by the "MSRV check" job in rust.yml. Bump only
 # with an explicit reason (dependency floor raised), never opportunistically.
@@ -54,10 +54,12 @@ bzip2 = "^0.6"
 chrono = { version = "^0.4", features = ["serde", "unstable-locales"] }
 env_logger = "^0.11"
 flate2 = "^1"
-# jsonwebtoken 10 requires an explicit crypto provider. Use rust_crypto (ring)
-# to stay consistent with the workspace's aws-lc-free rustls+ring policy.
+# jsonwebtoken requires an explicit crypto provider. Use rust_crypto (ring) to
+# stay consistent with the workspace's aws-lc-free rustls+ring policy; the 12.x
+# line also resolves the crypto-bigint (ECDSA) and curve25519-dalek (Ed25519)
+# advisories that 10.x pins.
 # use_pem enables RSA key loading from PEM (RS256 signing, JWKS).
-jsonwebtoken = { version = "^10", default-features = false, features = ["rust_crypto", "use_pem"] }
+jsonwebtoken = { version = "^12", default-features = false, features = ["rust_crypto", "use_pem"] }
 log = "^0.4"
 md5 = "^0.8"
 # metrics: facade for the HTTP request counter / latency histogram rendered at
@@ -76,6 +78,7 @@ redis = { version = "^1", features = [
   "uuid",
   "json",
   "aio",
+  "connection-manager",
 ] }
 reqwest = { version = "^0.13", default-features = false, features = [
   "charset",
@@ -87,7 +90,10 @@ reqwest = { version = "^0.13", default-features = false, features = [
   "brotli",
   "json",
   "multipart",
+  "stream",
 ] }
+# futures-util: /cdn 代理的流式透传（首块嗅探 + 剩余流拼接）。
+futures-util = { version = "^0.3", default-features = false, features = ["std"] }
 # rustls: pinned ring-only. default-features = false drops aws-lc-rs from the
 # default feature set; we re-enable only what we need (std, tls12, logging).
 # This is the single source of truth for the rustls crypto provider across

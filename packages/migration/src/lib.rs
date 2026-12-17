@@ -32,12 +32,28 @@ pub use sea_orm_migration::prelude::*;
 mod m20260927_000001_baseline;
 mod m20261001_000001_marker_visibility_index;
 mod m20261023_000001_drop_parent_fk;
+mod m20261129_000001_oauth_client_details;
+mod m20261214_000001_history_and_action_log_index;
+mod m20261215_000001_align_constraints;
+mod m20261215_000002_schema_parity;
+mod m20261216_000001_widen_audit_ip;
+mod m20261216_000002_business_key_uniques;
+
+pub use m20261215_000001_align_constraints::{DEFERRED_UNIQUE_INDEXES, EXPECTED_UNIQUE_INDEXES};
+pub use m20261215_000002_schema_parity::{
+    EXPECTED_COLUMN_DEFAULTS, EXPECTED_SCHEMA_INDEXES, EXPECTED_VARCHAR_LENGTHS,
+};
 
 /// 全部 24 个实体的唯一清单，顺序即外键依赖顺序（被引用表在前：sys_user
 /// → 独立主表 → 链接表 → 系统辅助表），与建表的 FOREIGN KEY 约束要求一致。
 /// baseline 迁移的 up（建表）/down（逆序删表）与 init_db 的 `--check`
 /// 漂移检测都经由本宏展开同一份列表——实体清单一旦手抄两份，两份迟早漂移，
 /// 而「清单漂移」正是漂移检测要消灭的问题，工具自身不能先犯。
+///
+/// 清单**有意不含** `system::oauth_client_details`（Java 建出的 Spring OAuth2
+/// 客户端表）：它的 DDL 以 Java 为准，手写在迁移
+/// `m20261129_000001_oauth_client_details` 里（baseline 已冻结，且实体推导的
+/// DDL 带不出 Java 的列默认值），所以漂移检测不覆盖这张表。
 ///
 /// 实体写 `_database::models::...` 全路径而非调用方 use 进来的短别名：宏经
 /// `#[macro_export]` 导出后会在 `_migration` 与 `_router` 两个 crate 里展开，
@@ -93,6 +109,12 @@ impl MigratorTrait for Migrator {
             Box::new(m20260927_000001_baseline::Migration),
             Box::new(m20261001_000001_marker_visibility_index::Migration),
             Box::new(m20261023_000001_drop_parent_fk::Migration),
+            Box::new(m20261129_000001_oauth_client_details::Migration),
+            Box::new(m20261214_000001_history_and_action_log_index::Migration),
+            Box::new(m20261215_000001_align_constraints::Migration),
+            Box::new(m20261215_000002_schema_parity::Migration),
+            Box::new(m20261216_000001_widen_audit_ip::Migration),
+            Box::new(m20261216_000002_business_key_uniques::Migration),
         ]
     }
 }

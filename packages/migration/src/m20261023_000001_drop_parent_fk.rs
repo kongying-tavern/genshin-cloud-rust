@@ -9,6 +9,10 @@
 //! 受影响表/列：area.parent_id、icon_type.parent_id、item_type.parent_id、
 //! tag_type.parent_id。幂等：约束不存在时 `DROP CONSTRAINT IF EXISTS` 为
 //! no-op，可安全在已部署库与全新库上执行。
+//!
+//! 表名带 schema 限定（round-8 P3-11）：未限定的 `ALTER TABLE "{table}"` 依赖
+//! 连接的 `search_path` 解析，与链上其余迁移（一律 `"{schema}"."{table}"`）
+//! 不一致；限定后语义不随连接设置变化。
 
 use sea_orm_migration::prelude::*;
 
@@ -25,11 +29,12 @@ const TARGETS: &[(&str, &str)] = &[
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let schema = _database::default_schema();
         for (table, constraint) in TARGETS {
             manager
                 .get_connection()
                 .execute_unprepared(&format!(
-                    "ALTER TABLE \"{table}\" DROP CONSTRAINT IF EXISTS \"{constraint}\""
+                    "ALTER TABLE \"{schema}\".\"{table}\" DROP CONSTRAINT IF EXISTS \"{constraint}\""
                 ))
                 .await?;
         }

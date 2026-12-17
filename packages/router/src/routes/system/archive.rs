@@ -5,7 +5,10 @@ use axum::{
     response::IntoResponse,
 };
 
-use crate::middlewares::ExtractAuthInfo;
+// Java 网关把 /system/archive/** 整组划给 MAP_USER 及以上（bootstrap.yml），
+// VISITOR / 匿名令牌空体 403 —— 与 ExtractAuthInfo + require_non_anonymous
+// 的旧形态不同，这是网关层的角色门槛（`ExtractMapUser`）。
+use crate::middlewares::ExtractMapUser;
 
 /// 槽位范围校验（route 层收口）：前端契约固定 5 个存档槽位（0..=4），
 /// 超限直接返回 400。校验通过后 i64 原值透传 do_*，不做 `as i32` 截断。
@@ -23,7 +26,7 @@ fn check_slot_index(slot_index: i64) -> Result<(), crate::routes::RouteError> {
 #[tracing::instrument(skip(db, auth))]
 pub async fn get_last(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
     Path(slot_index): Path<i64>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
     check_slot_index(slot_index)?;
@@ -46,7 +49,7 @@ pub async fn get_last(
 #[tracing::instrument(skip(db, auth))]
 pub async fn get_history(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
     Path(slot_index): Path<i64>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
     check_slot_index(slot_index)?;
@@ -69,7 +72,7 @@ pub async fn get_history(
 #[tracing::instrument(skip(db, auth))]
 pub async fn get_all_history(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
     let user_id = auth.info.id;
     match _functions::functions::system::archive::do_get_all_history(db.as_ref(), auth, user_id)
@@ -86,7 +89,7 @@ pub async fn get_all_history(
 #[tracing::instrument(skip(db, auth))]
 pub async fn put(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
     Path((slot_index, name)): Path<(i64, String)>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
@@ -112,7 +115,7 @@ pub async fn put(
 #[tracing::instrument(skip(db, auth))]
 pub async fn save(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
     Path(slot_index): Path<i64>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
@@ -138,7 +141,7 @@ pub async fn save(
 #[tracing::instrument(skip(db, auth))]
 pub async fn rename(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
     Path((slot_index, new_name)): Path<(i64, String)>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
     check_slot_index(slot_index)?;
@@ -162,7 +165,7 @@ pub async fn rename(
 #[tracing::instrument(skip(db, auth))]
 pub async fn restore(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
     Path(slot_index): Path<i64>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
     check_slot_index(slot_index)?;
@@ -185,7 +188,7 @@ pub async fn restore(
 #[tracing::instrument(skip(db, auth))]
 pub async fn delete_slot(
     State(db): State<crate::routes::SharedDb>,
-    ExtractAuthInfo(auth): ExtractAuthInfo,
+    ExtractMapUser(auth): ExtractMapUser,
     Path(slot_index): Path<i64>,
 ) -> Result<impl IntoResponse, crate::routes::RouteError> {
     check_slot_index(slot_index)?;
