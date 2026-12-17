@@ -61,6 +61,33 @@ def _load_dotenv() -> None:
 
 _load_dotenv()
 
+
+# ── OAuth client credentials (required for every /oauth/token call) ─────────
+#
+# `/oauth/token` 要求 OAuth **客户端**凭据（Java Spring OAuth2 契约）：与前端
+# `.env` 的 VITE_API_AUTH_USERNAME / VITE_API_AUTH_PASSWORD 对应同一行
+# `oauth_client_details`（`scripts/seed_oauth_client.py` 播种）。无默认值：未
+# 配置时 e2e 的已鉴权断言显式 SKIP（见 run_tests._api_headers），绝不把 401
+# 当作通过。
+OAUTH_CLIENT_ID = os.environ.get("OAUTH_CLIENT_ID", "")
+OAUTH_CLIENT_SECRET = os.environ.get("OAUTH_CLIENT_SECRET", "")
+
+
+def oauth_client_configured() -> bool:
+    """OAUTH_CLIENT_ID / OAUTH_CLIENT_SECRET 均已设置且非空时返回 True。"""
+    return bool(OAUTH_CLIENT_ID.strip()) and bool(OAUTH_CLIENT_SECRET.strip())
+
+
+def oauth_basic_auth() -> dict:
+    """`Authorization: Basic base64(client_id:client_secret)`——与前端
+    `src/api/oauth/oauth.ts` 发给 `/oauth/token` 的客户端凭据同形。
+    """
+    import base64
+
+    pair = f"{OAUTH_CLIENT_ID}:{OAUTH_CLIENT_SECRET}".encode("utf-8")
+    return {"Authorization": "Basic " + base64.b64encode(pair).decode("ascii")}
+
+
 # ── Vue frontend path (required in .env) ─────────────────────────────────────
 
 

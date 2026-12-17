@@ -1,8 +1,9 @@
 [package]
-authors = ["langyo <langyo.china@gmail.com>"]
-edition = "2024"
+authors.workspace = true
+edition.workspace = true
 name = "_router"
-publish = false
+publish.workspace = true
+rust-version.workspace = true
 version.workspace = true
 
 # Keep `cargo bench --workspace` on the real [[bench]] targets: bin targets
@@ -39,6 +40,20 @@ bcrypt = { workspace = true }
 bzip2 = { workspace = true }
 chrono = { workspace = true }
 env_logger = { workspace = true }
+# hyper / hyper-util：main.rs 自定义 accept 循环以关闭 HTTP/1 与 HTTP/2（明文
+# h2c）的 `auto_date_header`（axum::serve 未暴露该开关），使 Java 网关侧响应
+# （鉴权 401/403、/ws 400、101 升级）不带 `Date` 头，其余响应由路由内
+# `framework::date_header` 统一补齐。`http2` 显式声明：`server-auto` 已带入
+# 该特性，这里重复列出是为了让 main.rs 对 `Builder::http2` 的使用不依赖
+# 其它 crate 的特性统一。版本已在 Cargo.lock 中经 axum 锁定。
+hyper = { version = "^1", default-features = false }
+hyper-util = { version = "^0.1", default-features = false, features = [
+  "server-auto",
+  "http1",
+  "http2",
+  "tokio",
+  "service",
+] }
 jsonwebtoken = { workspace = true }
 log = { workspace = true }
 md5 = { workspace = true }
@@ -51,6 +66,8 @@ once_cell = { workspace = true }
 # 与 sea-orm（DbErr）、reqwest（Error）同一清单。
 redis = { workspace = true }
 reqwest = { workspace = true }
+futures-util = { workspace = true }
+bytes = { workspace = true }
 rustls = { workspace = true }
 sea-orm = { workspace = true }
 serde = { workspace = true }
@@ -58,6 +75,10 @@ serde_json = { workspace = true }
 socketioxide = { workspace = true }
 strum = { workspace = true }
 tokio = { workspace = true }
+# tower：直接依赖只为取 `Layer` / `Service` / `ServiceExt` trait（axum 0.8
+# 并不导出它们）。`/ws` 上下文仲裁层（routes::socketio）是自定义 tower 层，
+# `main.rs` 的自定义 accept 循环用 `ServiceExt::map_request` 注入 `ConnectInfo`。
+tower = { version = "^0.5", default-features = false, features = ["util"] }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 urlencoding = "2"

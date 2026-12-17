@@ -16,18 +16,35 @@ fn cdn_upstream() -> String {
         .to_string()
 }
 
-/// 从 URL 字符串中提取 host（小写、去 userinfo、去端口）；解析失败返回 None。
-/// 简单字符串解析即可满足白名单精确匹配，无需引入 url crate。
+/// 从 URL 字符串中提取 host（小写、去端口）；解析失败、非 http(s)、带 userinfo
+/// 或畸形 URI 一律返回 None。必须使用与 reqwest 相同的 WHATWG 解析器，手写
+/// 切分会在反斜杠/编码上与真实请求目标产生分歧（SSRF 白名单绕过）。
 fn url_host(url: &str) -> Option<String> {
-    let rest = url.split_once("://")?.1;
-    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    let host = host.rsplit('@').next().unwrap_or(host);
-    let host = host.split(':').next().unwrap_or(host);
-    if host.is_empty() {
+    // Parse with the same WHATWG URL parser reqwest uses; the previous manual
+    // split treated `\@` as a userinfo separator while the URL parser treats
+    // the backslash as a path delimiter, letting `http://127.0.0.1\@allowed`
+    // pass the whitelist as `allowed` and then fetch 127.0.0.1 (SSRF).
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    Some(host.to_ascii_lowercase())
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        // Whitelist entries are bare hosts; userinfo only creates ambiguity.
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    Some(host)
 }
+
+/// `u=` 图片代理的 host 白名单（小写、无端口）。functions 层图片地址改写的
+/// 触发 host（`IMAGE_PROXY_TRIGGER_HOST`）必须在其中——改写结果只经由
+/// 本代理取图，见文件末尾的单测。
+const IMG_PROXY_ALLOWED_HOSTS: [&str; 4] = [
+    "ddns.minemc.top",
+    "assets.yuanshen.site",
+    "tiles.yuanshen.site",
+    "v3.yuanshen.site",
+];
 
 /// 本地 dadian 配置文件路径（`CDN_DADIAN_CONFIG`，可选）。
 /// 指向一个预生成的 bz2 压缩配置；未设置时 `/cdn/dadian-preview.json.bz2`
@@ -43,31 +60,30 @@ pub(super) fn cdn_proxy() -> axum::Router {
     use axum::extract::State;
     use axum::http::Request;
     use axum::response::{IntoResponse, Response};
+    use futures_util::StreamExt;
     use std::time::Duration;
 
-    // Whitelist for the `u=` image proxy. The initial URL AND every redirect
-    // hop must stay on this list (or the configured CDN upstream host) —
-    // otherwise a 30x from a whitelisted host could drag the proxy into
-    // internal addresses (redirect-based SSRF).
-    const IMG_PROXY_ALLOWED_HOSTS: [&str; 4] = [
-        "ddns.minemc.top",
-        "assets.yuanshen.site",
-        "tiles.yuanshen.site",
-        "v3.yuanshen.site",
-    ];
+    // 白名单：初始 URL 与每一跳重定向的 host 都必须留在名单内（或是
+    // CDN_UPSTREAM 配置的 host）——否则白名单站的 30x 可能把代理带进内网
+    // 地址（重定向型 SSRF）。
 
+    // 通用客户端（代理运维配置的 CDN_UPSTREAM，path 由调用方拼接）**不跟随
+    // 重定向**（round-8 P2-03）：上游的 30x 原样透传给调用方（状态 + Location
+    // 头，浏览器自行决定是否跟随），服务端绝不替调用方去访问 Location 指向的
+    // 地址——否则上游一旦被劫持或存在开放重定向，代理就成了打内网的跳板。
     // 上游挂起时不能无限等待：连接 5s、整体 15s 超时。
     let client = std::sync::Arc::new(
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("build cdn client"),
     );
     // Strict client for the user-influenced img-proxy only: every redirect
-    // hop is re-validated against the whitelist. The generic CDN client above
-    // keeps default redirect handling for its operator-configured upstream,
-    // which may legitimately bounce across domains.
+    // hop is re-validated against the whitelist (a whitelisted site's 30x must
+    // not lead the proxy into an internal address); the generic CDN client
+    // above follows no redirect at all.
     let img_client = {
         let allowed: std::sync::Arc<[String]> =
             std::sync::Arc::new(IMG_PROXY_ALLOWED_HOSTS.map(String::from));
@@ -92,6 +108,7 @@ pub(super) fn cdn_proxy() -> axum::Router {
             .expect("build img proxy client")
     };
     let upstream = cdn_upstream();
+    let upstream_url = UpstreamUrl::new(&upstream);
     let dadian_override = dadian_config_file();
 
     Router::new()
@@ -101,9 +118,17 @@ pub(super) fn cdn_proxy() -> axum::Router {
                 let client = client.clone();
                 let img_client = img_client.clone();
                 let upstream = upstream.clone();
+                let upstream_url = upstream_url.clone();
                 let dadian_override = dadian_override.clone();
                 async move {
-                    let path = req.uri().path().trim_start_matches("/cdn");
+                    // `nest_service("/cdn", ...)` 已经剥掉挂载前缀（axum 的
+                    // `StripPrefix`），这里拿到的就是 `/xxx`。**不能再 trim 一次**：
+                    // 旧实现 `trim_start_matches("/cdn")` 把 `GET /cdn/cdn@host/x`
+                    // 的内层路径 `/cdn@host/x` 再剥成 `@host/x`，拼出的
+                    // `https://upstream@host/x` 被 WHATWG 解析成「userinfo +
+                    // host=host」——未鉴权调用方即可让服务端去 GET 任意主机并把
+                    // 响应回传（SSRF）。
+                    let path = req.uri().path();
 
                     // Special case: serve locally generated dadian config
                     if path == "/dadian-preview.json.bz2" {
@@ -160,13 +185,15 @@ pub(super) fn cdn_proxy() -> axum::Router {
                         }
                         match img_client.get(&decoded).send().await {
                             Ok(resp) => {
-                                let body = resp.bytes().await.unwrap_or_default();
+                                // 流式透传（round-7 R-3）：不再把整包读进内存，
+                                // 由 body stream 的 TCP 反压限制占用；15s 整体
+                                // 超时仍由 img_client 施加。
                                 return Response::builder()
                                     .status(200)
                                     .header("Content-Type", "image/png")
                                     .header("Access-Control-Allow-Origin", "*")
                                     .header("Cache-Control", "no-store")
-                                    .body(axum::body::Body::from(body))
+                                    .body(axum::body::Body::from_stream(resp.bytes_stream()))
                                     .unwrap()
                                     .into_response();
                             },
@@ -180,19 +207,32 @@ pub(super) fn cdn_proxy() -> axum::Router {
                             },
                         }
                     }
-                    // All other CDN paths: proxy to the configured upstream
-                    let url = format!("{upstream}{path}");
+                    // All other CDN paths: proxy to the configured upstream.
+                    // Host 只能来自 `CDN_UPSTREAM`：用 URL 解析 + set_path 拼，
+                    // 而不是字符串拼接——拼接时内层路径里的 `@` 会被解析成
+                    // userinfo 并改写 host（SSRF）。
+                    let Some(url) = upstream_url.join_path(path) else {
+                        return Response::builder()
+                            .status(502)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(axum::body::Body::from("CDN proxy error"))
+                            .unwrap()
+                            .into_response();
+                    };
 
-                    match client.get(&url).send().await {
-                        Ok(resp) => {
+                    match client.get(url).send().await {
+                        Ok(mut resp) => {
                             let status = resp.status();
                             let headers = resp.headers().clone();
-                            let body = resp.bytes().await.unwrap_or_default();
 
-                            // Check if CDN returned HTML (SPA fallback) instead of real content
-                            let is_html =
-                                body.starts_with(b"<!DOCTYPE") || body.starts_with(b"<html");
-                            if is_html {
+                            // SPA 兜底嗅探只看首个数据块（round-7 R-3：整包
+                            // 缓冲会让内存随上游对象体积无界增长；流式透传下
+                            // 由 TCP 反压限流，嗅探语义不变）。
+                            let first = match resp.chunk().await {
+                                Ok(Some(chunk)) => chunk,
+                                Ok(None) | Err(_) => bytes::Bytes::new(),
+                            };
+                            if first.starts_with(b"<!DOCTYPE") || first.starts_with(b"<html") {
                                 return Response::builder()
                                     .status(404)
                                     .header("Access-Control-Allow-Origin", "*")
@@ -203,7 +243,7 @@ pub(super) fn cdn_proxy() -> axum::Router {
 
                             let mut builder = Response::builder().status(status);
                             for (k, v) in headers.iter() {
-                                if k != "transfer-encoding" && k != "content-length" {
+                                if is_passthrough_response_header(k.as_str()) {
                                     builder = builder.header(k, v);
                                 }
                             }
@@ -211,8 +251,14 @@ pub(super) fn cdn_proxy() -> axum::Router {
                             // 上游响应无缓存头：浏览器可能启发式缓存到之前
                             // 网络抖动期的坏响应（502/空 body），禁止缓存。
                             builder = builder.header("Cache-Control", "no-store");
+                            let body = axum::body::Body::from_stream(
+                                futures_util::stream::once(async move {
+                                    Ok::<bytes::Bytes, reqwest::Error>(first)
+                                })
+                                .chain(resp.bytes_stream()),
+                            );
                             builder
-                                .body(axum::body::Body::from(body))
+                                .body(body)
                                 .unwrap_or_else(|_| {
                                     Response::builder()
                                         .status(500)
@@ -221,11 +267,13 @@ pub(super) fn cdn_proxy() -> axum::Router {
                                 })
                                 .into_response()
                         },
-                        Err(e) => Response::builder()
+                        // 错误体不回显 {e}：reqwest 的 Display 会带出内部上游
+                        // URL（round-7 R-04），对未认证调用方只给固定文案。
+                        Err(_) => Response::builder()
                             .status(502)
                             .header("Access-Control-Allow-Origin", "*")
                             .header("Cache-Control", "no-store")
-                            .body(axum::body::Body::from(format!("CDN proxy error: {e}")))
+                            .body(axum::body::Body::from("CDN proxy error"))
                             .unwrap()
                             .into_response(),
                     }
@@ -235,10 +283,228 @@ pub(super) fn cdn_proxy() -> axum::Router {
         .with_state(client)
 }
 
+/// 上游响应头里哪些可以原样透传。
+///
+/// 排除的几类（round-9 P2）：
+/// - `transfer-encoding` / `content-length`：分帧由本服务的流式 body 决定；
+/// - `set-cookie`：会以本服务域名种下上游的 cookie（会话固定 / 第三方跟踪）；
+/// - `access-control-*`：CORS 由本服务统一给（通配 + 不带凭据）；
+/// - `x-content-type-options` / `x-frame-options` / `content-security-policy`：
+///   安全头由本服务统一给，上游不应覆盖。
+fn is_passthrough_response_header(name: &str) -> bool {
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "transfer-encoding"
+            | "content-length"
+            | "set-cookie"
+            | "access-control-allow-origin"
+            | "access-control-allow-credentials"
+            | "access-control-allow-methods"
+            | "access-control-allow-headers"
+            | "x-content-type-options"
+            | "x-frame-options"
+            | "content-security-policy"
+    )
+}
+
+/// 已解析的 `CDN_UPSTREAM`：通用代理只改 path/query，host 恒为它自己。
+///
+/// 为什么不用 `format!("{upstream}{path}")`：字符串拼接会把内层路径里的
+/// `@` 变成 URL 的 userinfo 分隔符，`https://upstream@evil/x` 解析出的 host
+/// 是 `evil`——未鉴权调用方即可让本服务去 GET 任意主机（SSRF）。`set_path`
+/// 只会改写 path，host 由解析结果锁死；`//` 开头之类的畸形输入也被夹在
+/// 路径里而不是变成 authority。
+#[derive(Debug, Clone)]
+struct UpstreamUrl {
+    base: Option<reqwest::Url>,
+}
+
+impl UpstreamUrl {
+    fn new(raw: &str) -> Self {
+        let base = reqwest::Url::parse(raw).ok().filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.host().is_some()
+        });
+        if base.is_none() {
+            log::error!("CDN_UPSTREAM is not a usable http(s) base URL; /cdn forwarding disabled");
+        }
+        Self { base }
+    }
+
+    /// 拼出上游 URL：`path` 必须以 `/` 开头（axum 剥前缀后即是），非法输入
+    /// 返回 `None`。内部路径段里的 `@`、`?`、`#`、`..` 都由 `Url` 规则处理，
+    /// 不会逃出 host。
+    fn join_path(&self, path: &str) -> Option<reqwest::Url> {
+        let mut url = self.base.clone()?;
+        // 去掉点段，避免 `../` 逃出上游前缀。
+        let mut segments: Vec<&str> = Vec::new();
+        for segment in path.split('/') {
+            match segment {
+                "" | "." => {},
+                ".." => {
+                    segments.pop();
+                },
+                other => segments.push(other),
+            }
+        }
+        url.set_path(&format!("/{}", segments.join("/")));
+        url.set_query(None);
+        url.set_fragment(None);
+        Some(url)
+    }
+}
 /// Compress data with bz2 (pure Rust, no C dependency).
 fn bz2_bump(data: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let mut writer = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
     writer.write_all(data).ok();
     writer.finish().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IMG_PROXY_ALLOWED_HOSTS, UpstreamUrl, is_passthrough_response_header, url_host};
+
+    /// 白名单 host 解析必须与 reqwest 的 WHATWG 解析一致：反斜杠 userinfo
+    /// 绕过（`http://127.0.0.1\@allowed`）必须解析成内网 Host 而不是 allowed。
+    #[test]
+    fn url_host_uses_whatwg_parsing_and_rejects_ambiguous_forms() {
+        assert_eq!(
+            url_host("https://v3.yuanshen.site/path.png").as_deref(),
+            Some("v3.yuanshen.site")
+        );
+        assert_eq!(
+            url_host("HTTPS://V3.YUANSHEN.SITE/a").as_deref(),
+            Some("v3.yuanshen.site")
+        );
+        // userinfo / 反斜杠 userinfo：不得把 @ 后面的白名单 host 当 Host。
+        assert_eq!(url_host("https://v3.yuanshen.site@127.0.0.1/x"), None);
+        assert_eq!(
+            url_host("http://127.0.0.1:80\\@v3.yuanshen.site/"),
+            Some("127.0.0.1".to_string())
+        );
+        assert_eq!(url_host("http://127.0.0.1%5c@v3.yuanshen.site/"), None);
+        // 非 HTTP(S) scheme / 畸形 URL 一律拒绝。
+        for bad in [
+            "file:///etc/passwd",
+            "ftp://v3.yuanshen.site/x",
+            "not a url",
+            "//v3.yuanshen.site/x",
+            "",
+        ] {
+            assert_eq!(url_host(bad), None, "{bad:?}");
+        }
+        // 解析结果再由 whitelist 过滤：127.0.0.1 不在白名单里。
+        let parsed = url_host("http://127.0.0.1:80\\@v3.yuanshen.site/").unwrap();
+        assert!(!IMG_PROXY_ALLOWED_HOSTS.contains(&parsed.as_str()));
+    }
+
+    /// 图片地址改写的触发 host 必须在 img-proxy 白名单内：functions 层把含
+    /// 该 host 的地址改写为 `/cdn/img-proxy?u=`，这里不放行的话改写结果
+    /// 一律 403。两处各自修改时由本用例报出漂移。
+    #[test]
+    fn image_proxy_trigger_host_is_whitelisted() {
+        assert!(
+            IMG_PROXY_ALLOWED_HOSTS.contains(&_functions::functions::api::IMAGE_PROXY_TRIGGER_HOST),
+            "the rewrite trigger host must be reachable through the image proxy"
+        );
+    }
+
+    /// 回归：`nest_service` 已剥前缀，内层路径里的 `@` 不得改写 host。
+    /// 这是 round-9 P1-01：旧实现 `format!("{upstream}{path}")` 把
+    /// `GET /cdn/cdn@attacker/x` 变成 `https://upstream@attacker/x`，
+    /// 服务端真的去 GET attacker 并把响应原样回传（未鉴权 SSRF）。
+    #[test]
+    fn upstream_url_never_lets_the_path_redefine_the_host() {
+        let upstream = UpstreamUrl::new("https://v3.yuanshen.site");
+        for path in [
+            "/cdn@attacker.example/x",
+            "/cdn%2f@attacker.example/x",
+            "/@attacker.example/x",
+            "//attacker.example/x",
+            "/cdn@10.0.0.5:8443/",
+        ] {
+            let url = upstream.join_path(path).expect("valid upstream");
+            assert_eq!(
+                url.host_str(),
+                Some("v3.yuanshen.site"),
+                "path {path:?} must not move the host"
+            );
+            assert!(url.username().is_empty(), "path {path:?} produced userinfo");
+            assert!(
+                url.password().is_none(),
+                "path {path:?} produced a password"
+            );
+        }
+    }
+
+    /// 正常路径照旧转发，且点段不会逃出上游前缀。
+    #[test]
+    fn upstream_url_keeps_the_path_and_normalises_dot_segments() {
+        let upstream = UpstreamUrl::new("https://v3.yuanshen.site");
+        assert_eq!(
+            upstream.join_path("/marker/all").unwrap().as_str(),
+            "https://v3.yuanshen.site/marker/all"
+        );
+        assert_eq!(
+            upstream.join_path("/a/../b/./c").unwrap().as_str(),
+            "https://v3.yuanshen.site/b/c"
+        );
+        assert_eq!(
+            upstream.join_path("/").unwrap().as_str(),
+            "https://v3.yuanshen.site/"
+        );
+    }
+
+    /// 上游配置非法（空串 / 非 http(s) / 带 userinfo）时一律拒绝转发，
+    /// 而不是拼出一个畸形 URL。
+    #[test]
+    fn upstream_url_rejects_unusable_configuration() {
+        for raw in [
+            "",
+            "not a url",
+            "file:///etc",
+            "https://user:pass@v3.yuanshen.site",
+            "ftp://v3.yuanshen.site",
+        ] {
+            assert!(
+                UpstreamUrl::new(raw).join_path("/x").is_none(),
+                "{raw:?} must not be usable"
+            );
+        }
+    }
+
+    /// 回归（round-9 P2）：上游的会话/安全类响应头不得透传——`Set-Cookie` 会以
+    /// 本服务域名种 cookie，CORS 与安全头由本服务统一给，分帧头由流式 body 决定。
+    #[test]
+    fn upstream_response_headers_filter_the_dangerous_ones() {
+        for blocked in [
+            "set-cookie",
+            "Set-Cookie",
+            "SET-COOKIE",
+            "transfer-encoding",
+            "content-length",
+            "access-control-allow-origin",
+            "access-control-allow-credentials",
+            "x-content-type-options",
+            "x-frame-options",
+            "content-security-policy",
+        ] {
+            assert!(
+                !is_passthrough_response_header(blocked),
+                "{blocked} must not be relayed from the upstream"
+            );
+        }
+        for allowed in [
+            "content-type",
+            "etag",
+            "last-modified",
+            "cache-control",
+            "content-encoding",
+        ] {
+            assert!(is_passthrough_response_header(allowed), "{allowed}");
+        }
+    }
 }

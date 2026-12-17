@@ -4,12 +4,16 @@
 //! Also covers the OAuth session chain end-to-end: login issuance (token_type/
 //! jti payload contract + Java userId/userRoles response fields), refresh
 //! rotation (GETDEL replay protection), anonymous client-credentials tokens,
-//! and revocation (do_kick_out). Redis-semantic assertions are gated on a
-//! reachable Redis (`oauth_redis_conn`) — CI's `integration` job provisions
-//! only Postgres, so they self-skip there and the soft-degradation branches
-//! (DB-fallback parse, non-rotating refresh, no-op kick) are asserted instead.
+//! and revocation (do_kick_out). Redis-semantic assertions are gated through
+//! `oauth_redis_conn`: CI's `DB integration` job provisions Postgres + Redis
+//! and sets `GCS_TEST_DB=1` and `GCS_TEST_REDIS=1`, so missing/unreachable
+//! Redis fails closed there. When `GCS_TEST_REDIS` is unset and Redis is
+//! unreachable, `oauth_redis_conn` logs a skip notice and falls back to the
+//! soft-degradation branches (DB-fallback parse, non-rotating refresh, no-op
+//! kick).
 //!
-//! Same `GCS_TEST_DB` gate as `user_db_test`. Upgrades the e2e smoke checks
+//! Same `GCS_TEST_DB` gate as `user_db_test` (fail-closed when set, skips when
+//! unset). Upgrades the e2e smoke checks
 //! (which treated 401/403 as "route exists ✓") into real data assertions:
 //! seeds rows and verifies the business-layer functions return them. Exercises
 //! the `SafeEntityTrait` query path and the BinaryMD5 pipeline end-to-end.
@@ -49,11 +53,10 @@ use _utils::{
             MarkerTweakConfig, MarkerTweakConfigPropEnum, MarkerTweakConfigTypeEnum,
             MarkerTweakRequest, TweakMeta,
         },
-        score::{ScoreDataRequest, ScoreGenerateRequest},
     },
     types::{
         AccessPolicyItemEnum, AccessPolicyList, HiddenFlag, HistoryEditType, HistoryOperationType,
-        IconStyleType, MarkerLinkageLinkAction, SystemUserRole, auth::OauthScopeType,
+        IconStyleType, SystemUserRole, auth::OauthScopeType,
     },
 };
 use redis::AsyncCommands;
@@ -66,9 +69,9 @@ use sea_orm::{
 /// 自持连接映射：本 binary 只构建一次，**不写 `DB_CONN` 全局单例**——
 /// 连接注入重构的可测性验收点（测试隔离不依赖全局状态；下方测试开头的
 /// `DB_CONN.get().is_none()` 断言即 connect_db_map 不碰全局的证据）。
-/// 连接失败缓存为 `None`，与原先 `init_db_conn` 失败后按「跳过」处理的
-/// 语义一致。
-static MAP: OnceCell<Option<Arc<DatabaseConnectionMap>>> = OnceCell::const_new();
+/// `GCS_TEST_DB` 已设置时连库失败直接 panic（fail-closed），不再缓存
+/// `None` 静默跳过。
+static MAP: OnceCell<Arc<DatabaseConnectionMap>> = OnceCell::const_new();
 
 async fn map() -> Option<&'static DatabaseConnectionMap> {
     if std::env::var("GCS_TEST_DB").is_err() {
@@ -77,16 +80,13 @@ async fn map() -> Option<&'static DatabaseConnectionMap> {
     }
     let arc = MAP
         .get_or_init(|| async {
-            match _database::connect_db_map().await {
-                Ok(m) => Some(Arc::new(m)),
-                Err(e) => {
-                    eprintln!("skipped: connect_db_map failed: {e}");
-                    None
-                },
-            }
+            Arc::new(
+                _database::connect_db_map()
+                    .await
+                    .expect("GCS_TEST_DB is set, but connect_db_map failed"),
+            )
         })
-        .await
-        .as_ref()?;
+        .await;
     Some(arc)
 }
 
@@ -169,15 +169,17 @@ async fn seed_common_item(
         .last_insert_id)
 }
 
-/// Seed an icon row (used by the icon_doc assertions).
+/// Seed an icon row with an explicit id (used by the icon_doc assertions):
+/// ids can be handed out in an order other than the physical (insertion) one.
 async fn seed_icon(
     db: &sea_orm::DatabaseConnection,
     now: chrono::NaiveDateTime,
     name: &str,
+    id: i64,
 ) -> anyhow::Result<i64> {
     let am = icon_model::ActiveModel {
         version: Set(1),
-        id: NotSet,
+        id: Set(id),
         create_time: Set(now),
         update_time: Set(None),
         creator_id: Set(None),
@@ -188,10 +190,33 @@ async fn seed_icon(
         url: Set(format!("https://example.test/{name}.png")),
         url_variants: Set(None),
     };
-    Ok(icon_model::Entity::insert(am)
-        .exec(db)
-        .await?
-        .last_insert_id)
+    icon_model::Entity::insert(am).exec(db).await?;
+    Ok(id)
+}
+
+/// Seed one icon → type link with an explicit row id.
+async fn seed_icon_type_link(
+    db: &sea_orm::DatabaseConnection,
+    now: chrono::NaiveDateTime,
+    id: i64,
+    icon_id: i64,
+    type_id: i64,
+) -> anyhow::Result<()> {
+    itl_model::Entity::insert(itl_model::ActiveModel {
+        version: Set(1),
+        id: Set(id),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        type_id: Set(type_id),
+        icon_id: Set(icon_id),
+    })
+    .exec(db)
+    .await
+    .map(|_| ())
+    .map_err(Into::into)
 }
 
 async fn seed_user(
@@ -255,28 +280,118 @@ fn stub_anonymous_auth() -> AuthInfo {
     auth
 }
 
-/// Try to obtain a live Redis connection for the OAuth session assertions.
+/// Obtain a live Redis connection for the OAuth session assertions.
 ///
-/// Returns `None` when Redis is unreachable — CI's `integration` job only
-/// provisions Postgres (`test.yml`), so the Redis-semantic assertions (key
-/// layout, rotation, revocation) self-skip there, mirroring
-/// `redis_cache_db_test::redis`. A PING probe is needed because
-/// `get_multiplexed_async_connection` hands back a lazily-connected
-/// multiplexer: `redis_conn` is `Some` as long as the URL parses, even with
-/// no server behind it.
-async fn oauth_redis_conn() -> Option<redis::aio::MultiplexedConnection> {
+/// When `GCS_TEST_REDIS` is set (as in CI's `DB integration` job, which
+/// provisions Postgres + Redis), a missing or unreachable Redis panics
+/// (fail-closed) so Redis-semantic assertions cannot silently degrade. When
+/// `GCS_TEST_REDIS` is unset, logs a notice and returns `None` so local runs
+/// without Redis can still exercise the degraded branches. A PING probe is
+/// needed because the degraded `RedisPool::Client` variant hands back a
+/// lazily-established manager: `redis_conn` is `Some` as long as the URL
+/// parses, even with no server behind it.
+async fn oauth_redis_conn() -> Option<redis::aio::ConnectionManager> {
     let map = map().await?;
-    let client = map.redis_conn.as_ref()?;
-    let mut conn = client.get_multiplexed_async_connection().await.ok()?;
-    redis::cmd("PING")
-        .query_async::<String>(&mut conn)
-        .await
-        .ok()?;
+    let require_redis = std::env::var("GCS_TEST_REDIS").is_ok();
+    let client = match map.redis_conn.as_ref() {
+        Some(c) => c,
+        None if require_redis => {
+            panic!("GCS_TEST_REDIS is set, but Redis client is not configured (redis_conn is None)")
+        },
+        None => {
+            eprintln!(
+                "skipped: Redis is not configured (set GCS_TEST_REDIS=1 with a reachable Redis to require it)"
+            );
+            return None;
+        },
+    };
+    let mut conn = match client.connection().await {
+        Some(c) => c,
+        None if require_redis => {
+            panic!("GCS_TEST_REDIS is set, but Redis connection failed")
+        },
+        None => {
+            eprintln!("skipped: Redis connection failed; set GCS_TEST_REDIS=1 to require Redis");
+            return None;
+        },
+    };
+    if let Err(e) = redis::cmd("PING").query_async::<String>(&mut conn).await {
+        if require_redis {
+            panic!("GCS_TEST_REDIS is set, but Redis PING failed: {e}");
+        }
+        eprintln!("skipped: Redis PING failed ({e}); set GCS_TEST_REDIS=1 to require Redis");
+        return None;
+    }
     Some(conn)
+}
+
+/// 独立 Redis 客户端：与 `_database::connect_db_map` 同一 URL 形态（db 1 +
+/// 可选凭据），但不经过共享 [`MAP`]。
+///
+/// 共享 `MAP` 的连接池归属「首个使用它的测试」的 tokio runtime：那个测试
+/// 先结束、runtime 被拆除后，另一个测试再取连接就会撞 `A Tokio 1.x context
+/// was found, but it is being shutdown`。集成测试的每个 `#[tokio::test]` 各
+/// 起一个 runtime，所以不共用 `MAP` 的探针测试必须自持连接，才能与主测试
+/// 并行排队时保持确定。
+fn standalone_redis_client() -> Option<redis::Client> {
+    let require_redis = std::env::var("GCS_TEST_REDIS").is_ok();
+    let host = std::env::var("REDIS_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port = std::env::var("REDIS_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(6379);
+    let username = std::env::var("REDIS_USERNAME").unwrap_or_default();
+    let auth = match std::env::var("REDIS_PASSWORD") {
+        Ok(p) => format!("{username}:{p}@"),
+        Err(_) => format!("{username}@"),
+    };
+    match redis::Client::open(format!("redis://{auth}{host}:{port}/1")) {
+        Ok(c) => Some(c),
+        Err(e) if require_redis => {
+            panic!("GCS_TEST_REDIS is set, but the Redis URL is invalid: {e}")
+        },
+        Err(e) => {
+            eprintln!("skipped: invalid Redis URL ({e}); set GCS_TEST_REDIS=1 to require Redis");
+            None
+        },
+    }
+}
+
+/// 独立 Redis 连接 + PING 校验，错误语义与 [`oauth_redis_conn`] 一致
+/// （`GCS_TEST_REDIS` 设置时 fail-closed，否则 skip）。
+async fn standalone_redis_conn() -> Option<(redis::Client, redis::aio::MultiplexedConnection)> {
+    let require_redis = std::env::var("GCS_TEST_REDIS").is_ok();
+    let client = standalone_redis_client()?;
+    let mut conn = match client.get_multiplexed_async_connection().await {
+        Ok(c) => c,
+        Err(e) if require_redis => {
+            panic!("GCS_TEST_REDIS is set, but Redis connection failed: {e}")
+        },
+        Err(e) => {
+            eprintln!(
+                "skipped: Redis connection failed ({e}); set GCS_TEST_REDIS=1 to require Redis"
+            );
+            return None;
+        },
+    };
+    if let Err(e) = redis::cmd("PING").query_async::<String>(&mut conn).await {
+        if require_redis {
+            panic!("GCS_TEST_REDIS is set, but Redis PING failed: {e}");
+        }
+        eprintln!("skipped: Redis PING failed ({e}); set GCS_TEST_REDIS=1 to require Redis");
+        return None;
+    }
+    Some((client, conn))
 }
 
 #[tokio::test]
 async fn area_and_item_doc_business_assertions() {
+    // Gate before generating the 2048-bit RSA key so skipped runs (GCS_TEST_DB
+    // unset) and fail-closed DB errors do not pay the keygen cost first.
+    let Some(map) = map().await else {
+        return;
+    };
+
     // 可测性验收（连接注入重构）：本 binary 全程自持连接映射，绝无任何
     // 代码路径写 DB_CONN 全局——此断言即 connect_db_map 不碰全局的证据。
     // 若未来有人把测试（或被测代码）改回全局初始化，这里会当场失败。
@@ -311,9 +426,6 @@ async fn area_and_item_doc_business_assertions() {
         std::env::set_var("REDIS_REQUIRED", "false");
     }
 
-    let Some(map) = map().await else {
-        return;
-    };
     let db = &map.pg_conn;
     // ── Setup: FK-free tables for area + item ────────────────────────────────
     let ddls = [
@@ -359,6 +471,11 @@ async fn area_and_item_doc_business_assertions() {
     )
     .await
     .expect("recreate area + item + marker + punctuate tables");
+    // The tables were just rebuilt, so any archive page set left in Redis by an
+    // earlier run (a persistent local Redis keeps `binmd5:result:*` for an hour)
+    // describes data that no longer exists. Bump the epoch once here so the
+    // first md5 assertion below computes from this run's fixtures.
+    binary_doc::invalidate_all(map).await;
 
     // ── Seed one area + two items (different hidden_flag → 2 MD5 groups) ─────
     let now = chrono::Utc::now().naive_utc();
@@ -439,16 +556,18 @@ async fn area_and_item_doc_business_assertions() {
         map,
         auth.clone(),
         AreaAddRequest {
-            name: "Second Area".into(),
+            id: None,
+            version: None,
+            name: Some("Second Area".into()),
             code: Some("A2".into()),
             content: None,
-            icon_id: 0,
+            icon_id: Some(0),
             icon_tag: None,
-            parent_id: seeded_area_id,
+            parent_id: Some(seeded_area_id),
             is_final: None,
-            hidden_flag: HiddenFlag::Hidden,
-            sort_index: 1,
-            special_flag: 0,
+            hidden_flag: Some(HiddenFlag::Hidden),
+            sort_index: Some(1),
+            special_flag: Some(0),
         },
     )
     .await
@@ -501,16 +620,18 @@ async fn area_and_item_doc_business_assertions() {
         map,
         auth.clone(),
         AreaAddRequest {
-            name: "Third Area".into(),
+            id: None,
+            version: None,
+            name: Some("Third Area".into()),
             code: Some("A3".into()),
             content: None,
-            icon_id: 0,
+            icon_id: Some(0),
             icon_tag: None,
-            parent_id: seeded_area_id,
+            parent_id: Some(seeded_area_id),
             is_final: None,
-            hidden_flag: HiddenFlag::Visible,
-            sort_index: 2,
-            special_flag: 0,
+            hidden_flag: Some(HiddenFlag::Visible),
+            sort_index: Some(2),
+            special_flag: Some(0),
         },
     )
     .await
@@ -538,16 +659,18 @@ async fn area_and_item_doc_business_assertions() {
             map,
             stub_anonymous_auth(),
             AreaAddRequest {
-                name: "Anonymous Rejected".into(),
+                id: None,
+                version: None,
+                name: Some("Anonymous Rejected".into()),
                 code: None,
                 content: None,
-                icon_id: 0,
+                icon_id: Some(0),
                 icon_tag: None,
-                parent_id: -1,
+                parent_id: Some(-1),
                 is_final: None,
-                hidden_flag: HiddenFlag::Visible,
-                sort_index: 0,
-                special_flag: 0,
+                hidden_flag: Some(HiddenFlag::Visible),
+                sort_index: Some(0),
+                special_flag: Some(0),
             },
         )
         .await
@@ -907,19 +1030,42 @@ async fn area_and_item_doc_business_assertions() {
     // tokens were RS256-signed and verified through the same key material.
 
     // ==== Assertion 8: QQ registration stores the QQ number ====
-    // Java 契约：`/user/register/qq` 的 username 即 QQ 号，qq 字段缺省时
-    // 取 username（不做 openid 语义；openid 需服务端授权码换取）。
-    // 密码须满足最小长度策略（≥8 字符）；ip 供公开端点限流使用。
+    // Java 契约：`/user/register/qq` 的 username 即 QQ 号，注入假 QQ 核验器
+    // 避免测试期发起真实网络请求。密码须满足最小长度策略（≥8 字符）。
+    struct FakeQqFetcher;
+    impl user_fns::QqPortraitFetcher for FakeQqFetcher {
+        fn fetch<'a>(
+            &'a self,
+            qq: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<user_fns::QqPortraitResponse, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let body = format!(
+                r#"portraitCallBack({{"{qq}":["https://q1.qlogo.cn/g",0,0,0,0,0,"TestQQ",0]}})"#
+            );
+            Box::pin(async move {
+                Ok(user_fns::QqPortraitResponse {
+                    status: 200,
+                    body_bytes: body.into_bytes(),
+                })
+            })
+        }
+    }
     let qq_ip = "127.0.0.1:55555".parse::<std::net::SocketAddr>().unwrap();
-    let qq_id = user_fns::do_register_qq(
+    let qq_id = user_fns::do_register_qq_with_fetcher(
         map,
         qq_ip,
         None,
         None,
         None,
-        "10001".into(),
-        "pw12345678".into(),
+        Some("10001".into()),
+        Some("pw12345678".into()),
         None,
+        &FakeQqFetcher,
     )
     .await
     .expect("qq register succeeds")
@@ -936,18 +1082,24 @@ async fn area_and_item_doc_business_assertions() {
         Some("10001"),
         "qq field defaults to username"
     );
+    assert_eq!(qq_row.nickname.as_deref(), Some("TestQQ"));
+    assert_eq!(
+        qq_row.logo.as_deref(),
+        Some("https://q1.qlogo.cn/g?b=qq&nk=10001&s=640")
+    );
 
     // 重复注册同 QQ 号：username 占用被拒
     assert!(
-        user_fns::do_register_qq(
+        user_fns::do_register_qq_with_fetcher(
             map,
             qq_ip,
             None,
             None,
             None,
-            "10001".into(),
-            "pw12345678".into(),
-            None
+            Some("10001".into()),
+            Some("pw12345678".into()),
+            None,
+            &FakeQqFetcher,
         )
         .await
         .is_err(),
@@ -1013,13 +1165,10 @@ async fn area_and_item_doc_business_assertions() {
     score_fns::do_generate_score(
         map,
         auth.clone(),
-        ScoreGenerateRequest {
-            generator_id: None,
-            end_time: end_ms,
-            scope: "map".into(),
-            span: "DAY".into(),
-            start_time: start_ms,
-        },
+        Some(start_ms),
+        Some(end_ms),
+        Some("PUNCTUATE".into()),
+        Some("DAY"),
     )
     .await
     .expect("generate score")
@@ -1058,12 +1207,10 @@ async fn area_and_item_doc_business_assertions() {
     let data = score_fns::do_get_score_data(
         map,
         auth.clone(),
-        ScoreDataRequest {
-            end_time: end_ms,
-            scope: "map".into(),
-            span: "DAY".into(),
-            start_time: start_ms,
-        },
+        Some(start_ms),
+        Some(end_ms),
+        Some("PUNCTUATE".into()),
+        Some("DAY"),
     )
     .await
     .expect("get score data")
@@ -1080,9 +1227,10 @@ async fn area_and_item_doc_business_assertions() {
         "score read back from content"
     );
 
-    // ── Java-form score_stat content ({chars:{...},fields:{...}}, camelCase)
-    //    must be merged verbatim by do_get_score_data alongside the simplified
-    //    `{type,count,fieldWeight}` rows do_generate_score writes. ───────────
+    // ── Java-written score_stat rows must be merged verbatim by
+    //    do_get_score_data. Java only ever reads and writes scope PUNCTUATE
+    //    (`ScoreGenerateService.java:36`, `ScoreDataService.java:34`), so the
+    //    Java-shaped row is seeded under that scope.
     // Audit sample: `{"chars":{"markerTitle":0,"content":5},
     // "fields":{"updaterId":1,"updateTime":1,"content":1}}` (Java-written row).
     let java_user: i64 = 78;
@@ -1094,7 +1242,7 @@ async fn area_and_item_doc_business_assertions() {
         creator_id: Set(Some(java_user)),
         updater_id: Set(None),
         del_flag: Set(false),
-        scope: Set("map".into()),
+        scope: Set("PUNCTUATE".into()),
         span: Set("DAY".into()),
         span_start_time: Set(now_naive - chrono::Duration::days(1)),
         span_end_time: Set(now_naive + chrono::Duration::days(1)),
@@ -1111,12 +1259,10 @@ async fn area_and_item_doc_business_assertions() {
     let data = score_fns::do_get_score_data(
         map,
         auth.clone(),
-        ScoreDataRequest {
-            end_time: end_ms,
-            scope: "map".into(),
-            span: "DAY".into(),
-            start_time: start_ms,
-        },
+        Some(start_ms),
+        Some(end_ms),
+        Some("PUNCTUATE".into()),
+        Some("DAY"),
     )
     .await
     .expect("get score data (java-form)")
@@ -1124,13 +1270,27 @@ async fn area_and_item_doc_business_assertions() {
     .expect("get score data ok (java-form)");
     let samples = data.as_array().expect("samples array");
     assert!(!samples.is_empty(), "score rows returned");
-    let any = samples[0]["data"].as_object().expect("data map");
-    assert!(
-        any.contains_key("chars") || any.contains_key("fields"),
-        "score data carries chars/fields maps"
+    let java_sample = samples
+        .iter()
+        .find(|s| s["userId"].as_i64() == Some(java_user))
+        .expect("java-written row is returned under scope PUNCTUATE");
+    assert_eq!(
+        java_sample["data"]["chars"]["content"], 5,
+        "java-form chars are merged verbatim"
     );
-    // Per-user rows are merged by do_get_score_data; the exact row set
-    // depends on the generate/query time windows, so only shape is asserted above.
+    assert_eq!(
+        java_sample["data"]["fields"]["updaterId"], 1,
+        "java-form fields are merged verbatim"
+    );
+    assert_eq!(java_sample["scope"], "PUNCTUATE");
+    assert_eq!(java_sample["span"], "DAY");
+    // The generated row from the previous assertion is merged as well.
+    assert!(
+        samples
+            .iter()
+            .any(|s| s["userId"].as_i64() == Some(score_uid)),
+        "generated row is returned alongside the java-written one"
+    );
 
     // ── item_common: the add/delete/list pipeline operates on the
     //    item_area_public link table (Java parity), NOT on the item table ──
@@ -1159,7 +1319,15 @@ async fn area_and_item_doc_business_assertions() {
     .data
     .expect("list ok");
     assert_eq!(list.total, 2, "two common items linked");
-    let names: Vec<&str> = list.items.iter().map(|i| i.item.name.as_str()).collect();
+    // Java ItemAreaPublicVo: `itemId` names the item (`id` is the link row —
+    // the mock-backed response_envelope test pins that mapping; here the two
+    // id sequences overlap numerically, so only itemId is asserted).
+    let item_ids: Vec<i64> = list.items.iter().map(|i| i.item_id).collect();
+    assert!(
+        item_ids.contains(&item_a) && item_ids.contains(&item_c),
+        "records are keyed by itemId, got {item_ids:?}"
+    );
+    let names: Vec<&str> = list.items.iter().map(|i| i.name.as_str()).collect();
     assert!(names.contains(&"紫晶矿") && names.contains(&"日落果"));
     // The item table itself must be untouched by the add (no new rows created).
     let item_rows = item_model::Entity::find_safety()
@@ -1190,10 +1358,36 @@ async fn area_and_item_doc_business_assertions() {
     .expect("list ok");
     assert_eq!(list.total, 2, "dup add must not grow the list");
 
-    // delete(a) → the link row is soft-deleted (item rows remain), list drops to 1.
-    item_common_fns::do_delete(map, stub_auth(), item_a)
+    // delete(a) → the link row is soft-deleted (item rows remain), returns true;
+    // deleting it a second time or deleting an unknown item_id must return false
+    // (Java ItemCommonService.deleteCommonItem:128-131 `delete(...) == 1`).
+    let del_first = item_common_fns::do_delete(map, stub_auth(), item_a)
         .await
-        .expect("item_common delete");
+        .expect("item_common delete")
+        .data;
+    assert_eq!(
+        del_first,
+        Some(true),
+        "deleting an existing link returns true"
+    );
+    let del_again = item_common_fns::do_delete(map, stub_auth(), item_a)
+        .await
+        .expect("item_common delete second time")
+        .data;
+    assert_eq!(
+        del_again,
+        Some(false),
+        "deleting an already soft-deleted link must return false"
+    );
+    let del_missing = item_common_fns::do_delete(map, stub_auth(), 987_654_321)
+        .await
+        .expect("item_common delete missing")
+        .data;
+    assert_eq!(
+        del_missing,
+        Some(false),
+        "deleting a non-existent common item must return false"
+    );
     let list = item_common_fns::do_get_list(
         map,
         stub_auth(),
@@ -1207,7 +1401,7 @@ async fn area_and_item_doc_business_assertions() {
     .data
     .expect("list ok");
     assert_eq!(list.total, 1, "delete must drop the link");
-    assert_eq!(list.items[0].item.id, item_c, "the surviving item is c");
+    assert_eq!(list.items[0].item_id, item_c, "the surviving item is c");
     assert_eq!(
         item_model::Entity::find_safety_by_id(item_a)
             .one(db)
@@ -1244,23 +1438,19 @@ async fn area_and_item_doc_business_assertions() {
         first.keys().collect::<Vec<_>>()
     );
 
-    // icon_doc: seed icons + a type link, then all_bin_md5 / all_bin.
-    let icon_1 = seed_icon(db, now, "icon-a").await.expect("seed icon a");
-    let icon_2 = seed_icon(db, now, "icon-b").await.expect("seed icon b");
-    itl_model::Entity::insert(itl_model::ActiveModel {
-        version: Set(1),
-        id: NotSet,
-        create_time: Set(now),
-        update_time: Set(None),
-        creator_id: Set(None),
-        updater_id: Set(None),
-        del_flag: Set(false),
-        type_id: Set(7),
-        icon_id: Set(icon_1),
-    })
-    .exec(db)
-    .await
-    .expect("seed icon type link");
+    // icon_doc: seed icons + type links, then all_bin_md5 / all_bin. Rows are
+    // inserted in an order other than id order (icons 30 then 20; links 30
+    // then 10), so a blob that follows the physical order instead of an
+    // explicit ORDER BY is caught: the md5 must not depend on the physical
+    // layout.
+    let icon_1 = seed_icon(db, now, "icon-a", 30).await.expect("seed icon a");
+    let icon_2 = seed_icon(db, now, "icon-b", 20).await.expect("seed icon b");
+    seed_icon_type_link(db, now, 30, icon_1, 7)
+        .await
+        .expect("seed link 30");
+    seed_icon_type_link(db, now, 10, icon_1, 9)
+        .await
+        .expect("seed link 10");
 
     let icon_md5 = icon_doc::do_all_bin_md5(map, auth.clone(), serde_json::Value::Null)
         .await
@@ -1276,17 +1466,20 @@ async fn area_and_item_doc_business_assertions() {
     std::io::Read::read_to_end(&mut decoder, &mut decoded).expect("gunzip icon blob");
     let icons: Vec<serde_json::Value> = serde_json::from_slice(&decoded).expect("icon json");
     assert_eq!(icons.len(), 2, "both icons in the blob");
-    assert!(
-        icons.iter().any(|i| i["id"] == icon_2),
-        "second icon present in the blob"
+    let icon_ids: Vec<i64> = icons.iter().filter_map(|i| i["id"].as_i64()).collect();
+    assert_eq!(
+        icon_ids,
+        vec![icon_2, icon_1],
+        "icons ascend by id (20 before 30), not by insertion order"
     );
     let with_link = icons
         .iter()
         .find(|i| i["id"] == icon_1)
         .expect("icon 1 present");
     assert_eq!(
-        with_link["typeIdList"][0], 7,
-        "icon carries its typeIdList (camelCase, Java IconVo)"
+        with_link["typeIdList"],
+        serde_json::json!([9, 7]),
+        "icon carries its typeIdList (camelCase, Java IconVo), links by row id          (10 before 30), not by insertion order"
     );
     assert!(
         with_link.get("type_id_list").is_none(),
@@ -1349,7 +1542,7 @@ async fn area_and_item_doc_business_assertions() {
     // its own IP: the login rate limiter is global per IP (5 failures/min/IP,
     // Redis-backed with an in-process fallback) and shared with the policy
     // assertions above.
-    let ip_issue = "10.80.1.1:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_issue = "203.0.113.11:5678".parse::<std::net::SocketAddr>().unwrap();
     let uid_issue = seed_user(db, "oauth_issue", vec![], None, now)
         .await
         .expect("seed oauth_issue user");
@@ -1438,7 +1631,9 @@ async fn area_and_item_doc_business_assertions() {
         .expect("access token parses to a user VO");
     assert_eq!(issue_vo.id, uid_issue);
 
-    // Redis session keys (skipped without a reachable Redis — CI has none).
+    // Redis session keys. Under GCS_TEST_REDIS the shared connection helper
+    // panics when Redis is unreachable, so this branch is exercised in CI's DB
+    // integration job; the else branch only runs in an ungated local run.
     if let Some(mut r) = oauth_redis_conn().await {
         let access_key = format!("jwt:access:{}:{}", uid_issue, issue.jti);
         let refresh_key = format!("jwt:refresh:{}:{}", uid_issue, issue_refresh_claims.jti);
@@ -1468,7 +1663,7 @@ async fn area_and_item_doc_business_assertions() {
     }
 
     // ── Assertion 11: refresh rotation (GETDEL atomic consume) ───────────────
-    let ip_refresh = "10.80.2.1:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_refresh = "203.0.113.21:5678".parse::<std::net::SocketAddr>().unwrap();
     let uid_refresh = seed_user(db, "oauth_refresh", vec![], None, now)
         .await
         .expect("seed oauth_refresh user");
@@ -1657,10 +1852,10 @@ async fn area_and_item_doc_business_assertions() {
     }
 
     // ── Assertion 13: revocation (do_kick_out → revoke_user_sessions) ────────
-    let ip_kick_a = "10.80.3.1:5678".parse::<std::net::SocketAddr>().unwrap();
-    let ip_kick_b = "10.80.3.2:5678".parse::<std::net::SocketAddr>().unwrap();
-    let ip_kick_c = "10.80.3.3:5678".parse::<std::net::SocketAddr>().unwrap();
-    let ip_kick_d = "10.80.3.4:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_kick_a = "203.0.113.31:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_kick_b = "203.0.113.32:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_kick_c = "203.0.113.33:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_kick_d = "203.0.113.34:5678".parse::<std::net::SocketAddr>().unwrap();
     let uid_kick = seed_user(db, "oauth_kick", vec![], None, now)
         .await
         .expect("seed oauth_kick user");
@@ -1760,8 +1955,8 @@ async fn area_and_item_doc_business_assertions() {
     // ── Assertion 14: refresh evaluates access_policy like Java — a violation
     //    from a different IP only warns, the refresh still succeeds and the
     //    returned pair stays usable (in-place rotation on the next refresh). ──
-    let ip_pa = "10.80.5.1:5678".parse::<std::net::SocketAddr>().unwrap();
-    let ip_pb = "10.80.5.2:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_pa = "203.0.113.51:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_pb = "203.0.113.52:5678".parse::<std::net::SocketAddr>().unwrap();
     seed_user(
         db,
         "policy_refresh",
@@ -1802,7 +1997,7 @@ async fn area_and_item_doc_business_assertions() {
     // ── Assertion 15: device block revokes the user's sessions (coarse-
     //    grained, all devices). Blocking a device must kill the already-issued
     //    access/refresh pairs, not just gate future logins. ────────────────
-    let ip_bk = "10.80.6.1:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_bk = "203.0.113.61:5678".parse::<std::net::SocketAddr>().unwrap();
     let uid_bk = seed_user(db, "oauth_device_block", vec![], None, now)
         .await
         .expect("seed oauth_device_block user");
@@ -1824,7 +2019,7 @@ async fn area_and_item_doc_business_assertions() {
         .await
         .expect("fetch device row")
         .expect("device registered by login");
-    device_fns::do_update(map, stub_auth(), dev.id, 1)
+    device_fns::do_update(map, stub_auth(), Some(dev.id), Some(1))
         .await
         .expect("block the device");
 
@@ -1855,7 +2050,7 @@ async fn area_and_item_doc_business_assertions() {
     // ── Assertion 16: login rate limit — Redis-backed when reachable, with
     //    the in-process HashMap fallback otherwise. 5 failed attempts from a
     //    fresh IP within the 60s window block the 6th. ─────────────────────
-    let ip_lim = "10.80.7.1:5678".parse::<std::net::SocketAddr>().unwrap();
+    let ip_lim = "203.0.113.71:5678".parse::<std::net::SocketAddr>().unwrap();
     for _ in 0..5 {
         let err = oauth_fns::oauth_password_login(
             map,
@@ -1999,7 +2194,7 @@ async fn area_and_item_doc_business_assertions() {
         group_id: Set("grp-1".into()),
         from_id: Set(1),
         to_id: Set(999_999),
-        link_action: Set(MarkerLinkageLinkAction::Trigger),
+        link_action: Set(Some("TRIGGER".to_string())),
         link_reverse: Set(false),
         path: Set(None),
         extra: Set(None),
@@ -2078,6 +2273,558 @@ async fn area_and_item_doc_business_assertions() {
         0x0a, 0x04, 0x08, 0x02, 0x10, 0x06, // m6 {v:2, id:6}
     ]);
     assert_eq!(&*rebuilt, expected_rebuilt.as_slice(), "rebuilt bytes");
+
+    // ── S3: marker_doc / item_doc / icon_doc / score 对齐 Java 断言 ──────────
+    recreate_tables_fklless(
+        db,
+        &[
+            "area",
+            "item",
+            "item_type_link",
+            "marker",
+            "marker_item_link",
+            "marker_linkage",
+            "icon",
+            "icon_type_link",
+            "score_stat",
+            "sys_user",
+        ],
+        &[
+            ddl_without_foreign_keys(area_model::Entity),
+            ddl_without_foreign_keys(item_model::Entity),
+            ddl_without_foreign_keys(item_type_link_model::Entity),
+            ddl_without_foreign_keys(marker_model::Entity),
+            ddl_without_foreign_keys(mil_model::Entity),
+            ddl_without_foreign_keys(linkage_model::Entity),
+            ddl_without_foreign_keys(icon_model::Entity),
+            ddl_without_foreign_keys(itl_model::Entity),
+            ddl_without_foreign_keys(score_stat_model::Entity),
+            ddl_without_foreign_keys(sys_user_model::Entity),
+        ],
+    )
+    .await
+    .expect("recreate tables for S3 archive/score assertions");
+    binary_doc::invalidate_doc_cache(map).await;
+
+    // 1. marker_doc + item_doc 夹具：
+    //    - area 10: NORMAL 最终地区
+    //    - item 100, 200: NORMAL 未删；item 300: 彩蛋已软删
+    //    - marker 1: 无有效物品关联（必须排除）
+    //    - marker 2: 关联 item 100(未删) + item 300(已软删彩蛋) → 必须留在 NORMAL 页
+    //    - marker 3: 先关联 item 200 再关联 item 100 → itemList 必须按 itemId 升序 [100, 200]
+    //    - marker 4: Hidden 点位关联 item 100 (count=7) → item 100 的 NORMAL 组 count 必须只计 NORMAL 桶 (=2)
+    let area_am = area_model::ActiveModel {
+        id: Set(10),
+        version: Set(1),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        name: Set("S3Area".into()),
+        code: Set(None),
+        content: Set(None),
+        icon_id: Set(0),
+        parent_id: Set(-1),
+        is_final: Set(true),
+        hidden_flag: Set(HiddenFlag::Visible),
+        sort_index: Set(0),
+        special_flag: Set(0),
+    };
+    area_model::Entity::insert(area_am)
+        .exec(db)
+        .await
+        .expect("seed s3 area");
+
+    for (id, flag, del_flag) in [
+        (100i64, HiddenFlag::Visible, false),
+        (200i64, HiddenFlag::Visible, false),
+        (300i64, HiddenFlag::Suprise, true),
+    ] {
+        let am = item_model::ActiveModel {
+            id: Set(id),
+            version: Set(1),
+            create_time: Set(now),
+            update_time: Set(None),
+            creator_id: Set(None),
+            updater_id: Set(None),
+            del_flag: Set(del_flag),
+            name: Set(format!("S3Item{id}")),
+            area_id: Set(10),
+            default_refresh_time: Set(0),
+            default_content: Set(None),
+            default_count: Set(1),
+            icon_id: Set(1),
+            icon_style_type: Set(IconStyleType::Default),
+            hidden_flag: Set(flag),
+            sort_index: Set(0),
+            special_flag: Set(Some(0)),
+        };
+        item_model::Entity::insert(am)
+            .exec(db)
+            .await
+            .expect("seed s3 item");
+    }
+
+    // item 100 的 typeIdList 按乱序插入 (50, 10)，期望档案输出 [10, 50]
+    for type_id in [50i64, 10i64] {
+        let am = item_type_link_model::ActiveModel {
+            id: NotSet,
+            version: Set(1),
+            create_time: Set(now),
+            update_time: Set(None),
+            creator_id: Set(None),
+            updater_id: Set(None),
+            del_flag: Set(false),
+            item_id: Set(100),
+            type_id: Set(type_id),
+        };
+        item_type_link_model::Entity::insert(am)
+            .exec(db)
+            .await
+            .expect("seed item_type_link");
+    }
+
+    // 按 id 倒序插入：没有 ORDER BY 的全表扫描通常按物理顺序返回，夹具若按
+    // 1..4 的顺序写入，档案顺序断言分不出「排过序」和「碰巧按插入序」。
+    seed_snapshot_marker(db, now, 4, 1, HiddenFlag::Hidden)
+        .await
+        .expect("seed m4 (hidden marker for item count)");
+    seed_snapshot_marker(db, now, 3, 1, HiddenFlag::Visible)
+        .await
+        .expect("seed m3 (unsorted items)");
+    seed_snapshot_marker(db, now, 2, 1, HiddenFlag::Visible)
+        .await
+        .expect("seed m2 (soft-deleted egg item)");
+    seed_snapshot_marker(db, now, 1, 1, HiddenFlag::Visible)
+        .await
+        .expect("seed m1 (no items)");
+
+    // m2 -> item 100 (active) & item 300 (soft-deleted EasterEgg)
+    seed_snapshot_mil(db, now, 100, 2, false)
+        .await
+        .expect("mil m2->100");
+    seed_snapshot_mil(db, now, 300, 2, false)
+        .await
+        .expect("mil m2->300");
+    // m3 -> item 200 first, then item 100 (reverse itemId order)
+    seed_snapshot_mil(db, now, 200, 3, false)
+        .await
+        .expect("mil m3->200");
+    seed_snapshot_mil(db, now, 100, 3, false)
+        .await
+        .expect("mil m3->100");
+    // m4 (Hidden) -> item 100 with count=7
+    let mil_m4 = mil_model::ActiveModel {
+        id: NotSet,
+        version: Set(1),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        item_id: Set(100),
+        marker_id: Set(4),
+        count: Set(7),
+    };
+    mil_model::Entity::insert(mil_m4)
+        .exec(db)
+        .await
+        .expect("mil m4->100");
+
+    // 验证 marker_doc 分页档案
+    let marker_md5s = marker_doc_fns::do_list_page_bin_md5(map, stub_auth(), serde_json::json!({}))
+        .await
+        .expect("marker_doc md5 list")
+        .data
+        .expect("marker_doc md5 data");
+    // 只有 NORMAL (m2, m3) 与 Hidden (m4) 两页，不能出现 EasterEgg 页
+    assert_eq!(marker_md5s.len(), 2, "expected NORMAL + Hidden pages only");
+    let normal_bin = marker_doc_fns::do_list_page_bin(map, stub_auth(), marker_md5s[0].md5.clone())
+        .await
+        .expect("marker_doc normal bin");
+    let mut normal_json = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(&normal_bin[..]),
+        &mut normal_json,
+    )
+    .expect("gunzip marker_doc");
+    let normal_markers: Vec<serde_json::Value> =
+        serde_json::from_str(&normal_json).expect("parse marker_doc json");
+    let normal_ids: Vec<i64> = normal_markers
+        .iter()
+        .filter_map(|m| m["id"].as_i64())
+        .collect();
+    // m1（无关联）被排除，m2（关联已软删彩蛋物品）留在 NORMAL 页，按 id 升序
+    assert_eq!(normal_ids, vec![2, 3]);
+    let m3_item_ids: Vec<i64> = normal_markers[1]["itemList"]
+        .as_array()
+        .expect("m3 itemList")
+        .iter()
+        .filter_map(|it| it["itemId"].as_i64())
+        .collect();
+    assert_eq!(
+        m3_item_ids,
+        vec![100, 200],
+        "marker_doc itemList must be sorted by itemId asc"
+    );
+
+    // 验证 item_doc 档案
+    let item_md5s = item_doc::do_list_page_bin_md5(map, stub_auth(), serde_json::json!({}))
+        .await
+        .expect("item_doc md5 list")
+        .data
+        .expect("item_doc md5 data");
+    assert_eq!(item_md5s.len(), 1, "only NORMAL item group exists");
+    let item_bin = item_doc::do_list_page_bin(map, stub_auth(), item_md5s[0].md5.clone())
+        .await
+        .expect("item_doc normal bin");
+    let mut item_json = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(&item_bin[..]),
+        &mut item_json,
+    )
+    .expect("gunzip item_doc");
+    let item_vos: Vec<serde_json::Value> =
+        serde_json::from_str(&item_json).expect("parse item_doc json");
+    let item100 = item_vos
+        .iter()
+        .find(|v| v["id"].as_i64() == Some(100))
+        .expect("item 100 in item_doc");
+    assert_eq!(
+        item100["count"].as_i64(),
+        Some(2),
+        "NORMAL item count must only sum NORMAL bucket (2), not Hidden (7)"
+    );
+    let type_ids: Vec<i64> = item100["typeIdList"]
+        .as_array()
+        .expect("typeIdList")
+        .iter()
+        .filter_map(|v| v.as_i64())
+        .collect();
+    assert_eq!(
+        type_ids,
+        vec![10, 50],
+        "item_doc typeIdList must be sorted asc"
+    );
+
+    // 2. icon_doc 11 字段 schema 断言
+    let icon_am = icon_model::ActiveModel {
+        id: Set(501),
+        version: Set(2),
+        create_time: Set(now),
+        update_time: Set(Some(now)),
+        creator_id: Set(Some(1)),
+        updater_id: Set(Some(2)),
+        del_flag: Set(false),
+        tag: Set("S3IconTag".into()),
+        description: Set("S3IconDesc".into()),
+        url: Set("https://example.com/s3.png".into()),
+        url_variants: Set(Some(
+            serde_json::json!({"1x": "https://example.com/s3.png"}),
+        )),
+    };
+    icon_model::Entity::insert(icon_am)
+        .exec(db)
+        .await
+        .expect("seed s3 icon");
+    let icon_bin = icon_doc::do_all_bin(map, stub_auth())
+        .await
+        .expect("icon_doc all_bin");
+    let mut icon_json = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(&icon_bin[..]),
+        &mut icon_json,
+    )
+    .expect("gunzip icon_doc");
+    let icon_vos: Vec<serde_json::Value> =
+        serde_json::from_str(&icon_json).expect("parse icon_doc json");
+    assert_eq!(icon_vos.len(), 1);
+    let icon_obj = icon_vos[0].as_object().expect("icon object");
+    assert!(icon_obj.get("name").is_none(), "must not emit legacy name");
+    assert_eq!(
+        icon_obj.get("tag").and_then(|v| v.as_str()),
+        Some("S3IconTag")
+    );
+    assert_eq!(
+        icon_obj.len(),
+        11,
+        "IconDocVo must have 11 Java IconVo fields"
+    );
+
+    // 3. score scope 校验 + 6 字段 SysUserSmallVo（含已软删用户）断言
+    // 查询窗口与夹具都钉在固定的历史日（2026-06-15，+08:00 日历日），不依赖
+    // 运行时刻：若用 now-1h 之类的相对时间，在本地时间 00:00–01:00 之间运行
+    // 时夹具会落到前一天的桶里，被窗口过滤掉。
+    use chrono::TimeZone;
+    let shanghai = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+    let day_ms = shanghai
+        .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
+        .unwrap()
+        .timestamp_millis() as f64;
+    // 桶边界与 Java 一致：该日的 00:00:00 与 23:59:59（+08:00），存为 UTC。
+    let span_start = shanghai
+        .with_ymd_and_hms(2026, 6, 15, 0, 0, 0)
+        .unwrap()
+        .naive_utc();
+    let span_end = shanghai
+        .with_ymd_and_hms(2026, 6, 15, 23, 59, 59)
+        .unwrap()
+        .naive_utc();
+
+    // 给「未知 scope 不生成」配上可失败的前置数据：窗口内的一条点位历史、一个
+    // 新建点位，以及该 scope 下已存在的一行统计。没有它们，generate 会在查不到
+    // 任何点位时提前返回，把 scope 守卫删掉这条断言也不会变红。
+    let window_time = shanghai
+        .with_ymd_and_hms(2026, 6, 15, 8, 0, 0)
+        .unwrap()
+        .naive_utc();
+    seed_snapshot_marker(db, window_time, 5, 1, HiddenFlag::Visible)
+        .await
+        .expect("seed marker inside the score window");
+    history_model::Entity::insert(history_model::ActiveModel {
+        id: NotSet,
+        version: Set(1),
+        create_time: Set(window_time),
+        update_time: Set(None),
+        creator_id: Set(Some(901)),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        content: Set(r#"{"markerTitle":"a","content":"b"}"#.to_string()),
+        md5: Set(None),
+        t_id: Set(5),
+        history_type: Set(Some(HistoryOperationType::Position)),
+        ipv4: Set(None),
+        edit_type: Set(HistoryEditType::Modified),
+    })
+    .exec(db)
+    .await
+    .expect("seed history inside the score window");
+    score_stat_model::Entity::insert(score_stat_model::ActiveModel {
+        id: NotSet,
+        version: Set(1),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(Some(1)),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        scope: Set("UNKNOWN_SCOPE".into()),
+        span: Set("DAY".into()),
+        span_start_time: Set(span_start),
+        span_end_time: Set(span_end),
+        user_id: Set(Some(999)),
+        content: Set(Some(serde_json::json!({"fields": {}, "chars": {}}))),
+    })
+    .exec(db)
+    .await
+    .expect("seed unknown-scope score_stat");
+
+    score_fns::do_generate_score(
+        map,
+        stub_auth(),
+        Some(day_ms),
+        Some(day_ms),
+        Some("UNKNOWN_SCOPE".into()),
+        Some("DAY"),
+    )
+    .await
+    .expect("generate with unknown scope should be no-op");
+    let stat_rows = score_stat_model::Entity::find_safety()
+        .all(db)
+        .await
+        .expect("query score_stat");
+    assert_eq!(
+        stat_rows.len(),
+        1,
+        "unknown scope must neither clear the stored rows nor write new ones"
+    );
+    assert_eq!(stat_rows[0].scope, "UNKNOWN_SCOPE");
+    assert_eq!(stat_rows[0].user_id, Some(999));
+
+    // 写入活跃用户 (901) 与已软删用户 (902)
+    for (uid, uname, del_flag, qq, remark) in [
+        (901i64, "active_u", false, "111", "active_remark"),
+        (902i64, "deleted_u", true, "222", "deleted_remark"),
+    ] {
+        let am = sys_user_model::ActiveModel {
+            id: Set(uid),
+            version: Set(1),
+            create_time: Set(now),
+            update_time: Set(None),
+            creator_id: Set(None),
+            updater_id: Set(None),
+            del_flag: Set(del_flag),
+            username: Set(uname.into()),
+            password: Set("test-password".into()),
+            nickname: Set(Some(format!("nick_{uname}"))),
+            qq: Set(Some(qq.into())),
+            phone: Set(Some("13800000000".into())),
+            logo: Set(Some("https://example.com/a.png".into())),
+            role_id: Set(SystemUserRole::MapUser),
+            remark: Set(Some(remark.into())),
+            access_policy: Set(None),
+        };
+        sys_user_model::Entity::insert(am)
+            .exec(db)
+            .await
+            .expect("seed score user");
+    }
+
+    // 写入 3 条 score_stat（活跃用户 901、已软删用户 902、不存在用户 999）。
+    for uid in [901i64, 902i64, 999i64] {
+        let am = score_stat_model::ActiveModel {
+            id: NotSet,
+            version: Set(1),
+            create_time: Set(now),
+            update_time: Set(None),
+            creator_id: Set(Some(1)),
+            updater_id: Set(None),
+            del_flag: Set(false),
+            scope: Set("PUNCTUATE".into()),
+            span: Set("DAY".into()),
+            span_start_time: Set(span_start),
+            span_end_time: Set(span_end),
+            user_id: Set(Some(uid)),
+            content: Set(Some(serde_json::json!({
+                "fields": {"markerTitle": 1},
+                "chars": {"markerTitle": 3}
+            }))),
+        };
+        score_stat_model::Entity::insert(am)
+            .exec(db)
+            .await
+            .expect("seed score_stat");
+    }
+
+    // 未知 scope 查询直接返回空数组
+    let unknown_data = score_fns::do_get_score_data(
+        map,
+        stub_auth(),
+        Some(day_ms),
+        Some(day_ms),
+        Some("UNKNOWN_SCOPE".into()),
+        Some("DAY"),
+    )
+    .await
+    .expect("score data unknown scope")
+    .data
+    .expect("score data payload");
+    assert_eq!(unknown_data.as_array().unwrap().len(), 0);
+
+    // PUNCTUATE 查询：返回 3 行，每行 user 为 6 字段 SysUserSmallVo
+    let score_data = score_fns::do_get_score_data(
+        map,
+        stub_auth(),
+        Some(day_ms),
+        Some(day_ms),
+        Some("PUNCTUATE".into()),
+        Some("DAY"),
+    )
+    .await
+    .expect("score data punctuate")
+    .data
+    .expect("score data payload");
+    let rows = score_data.as_array().expect("score rows array");
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        let u = row["user"].as_object().expect("user object");
+        assert_eq!(u.len(), 6, "SysUserSmallVo must have 6 fields");
+        for k in ["username", "nickname", "qq", "phone", "logo", "remark"] {
+            assert!(u.contains_key(k), "missing key {k} in score user");
+        }
+    }
+    let row_902 = rows
+        .iter()
+        .find(|r| r["userId"].as_i64() == Some(902))
+        .expect("row for soft-deleted user 902");
+    assert_eq!(
+        row_902["user"]["username"].as_str(),
+        Some("deleted_u"),
+        "soft-deleted user must still be resolved"
+    );
+    assert_eq!(row_902["user"]["remark"].as_str(), Some("deleted_remark"));
+    let row_999 = rows
+        .iter()
+        .find(|r| r["userId"].as_i64() == Some(999))
+        .expect("row for missing user 999");
+    assert!(row_999["user"]["username"].is_null());
+
+    // ── score_stat 的审计字段与真实外键 ──────────────────────────────────────
+    // 上面的夹具都建在去掉外键的表上；这里把 score_stat 按实体原样重建（带
+    // `fk-score_stat-creator_id` / `fk-score_stat-updater_id`）。生成时审计字段
+    // 记的是生成者（Java `getScoreData` 的 operatorId），`user_id` 才是贡献者：
+    // 窗口里有 creator 为空的点位（归到用户 0），把贡献者写进 creator_id 会撞外键。
+    let ddl = {
+        let schema = Schema::new(sea_orm::DbBackend::Postgres);
+        let stmt: TableCreateStatement = schema.create_table_from_entity(score_stat_model::Entity);
+        stmt.to_string(sea_orm::sea_query::PostgresQueryBuilder)
+    };
+    assert!(
+        ddl.contains("fk-score_stat-creator_id"),
+        "score_stat DDL must carry the creator foreign key: {ddl}"
+    );
+    db.execute_unprepared("DROP TABLE IF EXISTS score_stat CASCADE")
+        .await
+        .expect("drop score_stat");
+    db.execute_unprepared(&ddl)
+        .await
+        .expect("create score_stat with its foreign keys");
+    // 生成者（stub_auth 的 id = 1）必须是 sys_user 里真实存在的用户。
+    sys_user_model::Entity::insert(sys_user_model::ActiveModel {
+        id: Set(1),
+        version: Set(1),
+        create_time: Set(now),
+        update_time: Set(None),
+        creator_id: Set(None),
+        updater_id: Set(None),
+        del_flag: Set(false),
+        username: Set("score_generator".into()),
+        password: Set("test-password".into()),
+        nickname: Set(None),
+        qq: Set(None),
+        phone: Set(None),
+        logo: Set(None),
+        role_id: Set(SystemUserRole::Admin),
+        remark: Set(None),
+        access_policy: Set(None),
+    })
+    .exec(db)
+    .await
+    .expect("seed the generator user");
+
+    score_fns::do_generate_score(
+        map,
+        stub_auth(),
+        Some(start_ms),
+        Some(end_ms),
+        Some("PUNCTUATE".into()),
+        Some("DAY"),
+    )
+    .await
+    .expect("score generation must satisfy the score_stat foreign keys");
+    let generated = score_stat_model::Entity::find_safety()
+        .all(db)
+        .await
+        .expect("fetch generated score_stat");
+    assert!(
+        !generated.is_empty(),
+        "the markers and histories inside the window produce rows"
+    );
+    assert!(
+        generated
+            .iter()
+            .all(|r| r.scope == "PUNCTUATE" && r.creator_id == Some(1) && r.updater_id == Some(1)),
+        "audit columns record the generator, got {:?}",
+        generated
+            .iter()
+            .map(|r| (r.scope.clone(), r.creator_id, r.updater_id, r.user_id))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        generated.iter().any(|r| r.user_id == Some(0)),
+        "contributions without a creator are attributed to user 0, got {:?}",
+        generated.iter().map(|r| r.user_id).collect::<Vec<_>>()
+    );
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -2138,4 +2885,126 @@ async fn seed_snapshot_mil(
     };
     mil_model::Entity::insert(am).exec(db).await?;
     Ok(())
+}
+
+/// 地区写路径必须让档案缓存失效。
+///
+/// `item_doc` / `marker_doc` 的分组键是「area 覆盖后的生效 flag」，而
+/// `areaFinalFlagMap` / `areaNonFinalFlagMap` 直接取自地区的 `is_final` /
+/// `hidden_flag`。地区新增、更新、级联删除都会改变分组，但 `area.rs` 此前
+/// 一次 `invalidate_doc_cache` 都没调，其它副本只能在 TTL（3600s）到期后
+/// 才看到新分组。
+///
+/// 失效的跨副本可见副作用是 Redis 的 `binmd5:epoch` 自增，这里就断言它。
+///
+/// 隔离：本测试**自建连接映射**，指向一个专用 schema，并把 area / item /
+/// marker 等表就地建好。它不读写共享的 `map()`，因此既不依赖另一个测试的
+/// 建表顺序，也不会把自己的探针行留在别人的断言里（`item_doc` 的分页数量
+/// 断言对地区集合敏感）。
+#[tokio::test]
+async fn area_writes_invalidate_binary_doc_cache() {
+    // 本测试不碰共享 `MAP`：PG 与 Redis 均自持连接（见 `standalone_redis_conn`
+    // 的注释——共享池绑定在首个使用者的 tokio runtime 上，跨 runtime 复用
+    // 在并行调度下会撞「Tokio context is being shutdown」）。
+    if std::env::var("GCS_TEST_DB").is_err() {
+        eprintln!("skipped: set GCS_TEST_DB=1 with a reachable Postgres to run");
+        return;
+    }
+    let Some((redis_client, mut redis)) = standalone_redis_conn().await else {
+        return;
+    };
+
+    // 专用 schema：与共享 schema 完全隔离。
+    let schema = "gcs_invalidate_probe";
+    let map = {
+        let mut opt =
+            sea_orm::ConnectOptions::new(std::env::var("GCS_TEST_URL").unwrap_or_else(|_| {
+                let host = std::env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+                let port = std::env::var("DB_PORT").unwrap_or_else(|_| "5432".into());
+                let user = std::env::var("DB_USERNAME").unwrap_or_else(|_| "genshin_map".into());
+                let pass = std::env::var("DB_PASSWORD").unwrap_or_default();
+                let name = std::env::var("DB_DATABASE").unwrap_or_else(|_| "genshin_map".into());
+                format!("postgres://{user}:{pass}@{host}:{port}/{name}")
+            }));
+        opt.set_schema_search_path(schema);
+        let db = sea_orm::Database::connect(opt)
+            .await
+            .expect("connect isolated schema");
+        // 先删再建：上一轮中断的运行可能留下同名 schema 与残留表。
+        db.execute_unprepared(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+            .await
+            .expect("drop stale isolated schema");
+        db.execute_unprepared(&format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#))
+            .await
+            .expect("create isolated schema");
+        // 同一 Redis（同 host/port/db1，epoch 是跨副本的必须与生产同一份），
+        // 但用本测试自己的 client —— 不借用共享 MAP 里绑在别的 runtime 上的池。
+        _database::DatabaseConnectionMap {
+            pg_conn: db,
+            redis_conn: Some(_database::RedisPool::Client(redis_client.clone())),
+            minio_conn: None,
+        }
+    };
+
+    // 只建 area 与其级联涉及的三张表。
+    // do_add 会连带写 item_area_public（复制公共物品）与 marker_item_link，
+    // 四张表都要就位。
+    for stmt in [
+        ddl_without_foreign_keys(area_model::Entity),
+        ddl_without_foreign_keys(item_model::Entity),
+        ddl_without_foreign_keys(iap_model::Entity),
+        ddl_without_foreign_keys(mil_model::Entity),
+        ddl_without_foreign_keys(marker_model::Entity),
+    ] {
+        map.pg_conn
+            .execute_unprepared(&stmt)
+            .await
+            .expect("create probe tables");
+    }
+
+    let auth = stub_auth_with_role(SystemUserRole::MapManager);
+    let epoch_before: Option<i64> = redis::cmd("GET")
+        .arg("binmd5:epoch")
+        .query_async(&mut redis)
+        .await
+        .expect("read epoch before area write");
+
+    area_fns::do_add(
+        &map,
+        auth,
+        AreaAddRequest {
+            id: None,
+            version: None,
+            name: Some("Epoch Probe Area".into()),
+            code: Some("EPOCH-PROBE".into()),
+            content: None,
+            icon_id: Some(0),
+            icon_tag: None,
+            parent_id: Some(-1),
+            is_final: None,
+            hidden_flag: Some(HiddenFlag::Hidden),
+            sort_index: Some(0),
+            special_flag: Some(0),
+        },
+    )
+    .await
+    .expect("area do_add for epoch probe")
+    .data
+    .expect("area add payload");
+
+    let epoch_after: Option<i64> = redis::cmd("GET")
+        .arg("binmd5:epoch")
+        .query_async(&mut redis)
+        .await
+        .expect("read epoch after area write");
+    assert!(
+        epoch_after.unwrap_or(0) > epoch_before.unwrap_or(0),
+        "area do_add must bump binmd5:epoch ({epoch_before:?} -> {epoch_after:?});          without it every replica keeps serving stale item_doc/marker_doc groups"
+    );
+
+    // 收尾：删掉专用 schema（本测试只碰它）。
+    map.pg_conn
+        .execute_unprepared(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+        .await
+        .expect("drop isolated schema");
 }

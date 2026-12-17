@@ -4,6 +4,11 @@
 /target
 
 .env
+# 本地覆盖的环境变量文件（P3）：`.env.example` 是模板，`_env.*` 是各部署
+# 留下的真实配置副本，不能入库。
+_env.*
+.env.*
+!.env.example
 
 # 历史回归会话工件；套件本体已在 tests/python/
 /.regression/

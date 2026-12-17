@@ -31,12 +31,16 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use std::net::IpAddr;
+
 use axum::{
     extract::{Request, State},
     http::{StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+
+use crate::middlewares::ExtractIP;
 use sea_orm::ConnectionTrait;
 use serde_json::json;
 
@@ -96,12 +100,59 @@ fn prometheus_handle() -> Option<&'static metrics_exporter_prometheus::Prometheu
     PROMETHEUS.get().and_then(Option::as_ref)
 }
 
+/// `/metrics` 来源是否属于部署网络（round-8 P3-01）：回环、RFC 1918 私网、
+/// 100.64/10 共享地址（CGNAT / 容器网络）、链路本地，以及 IPv6 的回环、
+/// fc00::/7 唯一本地、fe80::/10 链路本地。公网来源一律不算。
+fn is_deployment_network(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                // 100.64.0.0/10（is_shared 尚未稳定）
+                || (a == 100 && (64..=127).contains(&b))
+        },
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            v6.is_loopback()
+                // fc00::/7 唯一本地（is_unique_local 尚未稳定）
+                || (seg[0] & 0xfe00) == 0xfc00
+                // fe80::/10 链路本地（is_unicast_link_local 尚未稳定）
+                || (seg[0] & 0xffc0) == 0xfe80
+        },
+    }
+}
+
+/// `GET /metrics` 的来源判定：开了 `TRUST_PROXY_HEADERS` 以代理头里的真实
+/// 客户端为准，否则看 socket 对端；两者都拿不到（oneshot 测试等）时不限制。
+fn metrics_peer_allowed(proxy_ip: Option<IpAddr>, native_ip: Option<IpAddr>) -> bool {
+    match proxy_ip.or(native_ip) {
+        Some(ip) => is_deployment_network(ip),
+        None => true,
+    }
+}
+
 /// `GET /metrics` — Prometheus text exposition (version 0.0.4).
 ///
-/// Unauthenticated like `/health`: scrapers run inside the deployment
-/// network and proxying a scrape through auth would require storing
-/// credentials next to Prometheus.
-pub async fn metrics() -> Response {
+/// Unauthenticated like `/health` — scrapers must not hold credentials — but
+/// restricted to deployment-network peers (round-8 P3-01): the endpoint has
+/// no auth layer, so a public source gets a bare 404 instead of the scrape
+/// (indistinguishable from nginx blocking the path).
+pub async fn metrics(ExtractIP(proxy_ip): ExtractIP, req: Request) -> Response {
+    let native_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip());
+    let proxy_ip = proxy_ip.map(|addr| addr.ip());
+    if !metrics_peer_allowed(proxy_ip, native_ip) {
+        tracing::warn!(
+            ?proxy_ip,
+            ?native_ip,
+            "metrics scrape refused for a public source"
+        );
+        return (StatusCode::NOT_FOUND, "").into_response();
+    }
     match prometheus_handle() {
         Some(handle) => (
             [(
@@ -123,20 +174,26 @@ pub async fn metrics() -> Response {
 ///
 /// Response shapes:
 /// - DB down: `503 {"status":"unavailable","db":false,...}`
-/// - Redis configured but down: `200 {"status":"degraded","db":true,"redis":false}`
+/// - Redis configured but down: `200 {"status":"degraded",...}`（REDIS_REQUIRED=true
+///   时为 `503 {"status":"unavailable",...}`）
 /// - Redis not configured: `200 {"status":"ok","db":true,"redis":null}`
 /// - all good: `200 {"status":"ok","db":true,"redis":true}`
 pub async fn health(State(db): State<SharedDb>) -> Response {
     let db_probe = async { probe_db(&db.pg_conn).await };
     let redis_probe = async {
         match db.redis_conn.as_ref() {
-            Some(client) => Some(probe_redis(client).await),
+            Some(pool) => Some(probe_redis(pool).await),
             None => None,
         }
     };
     let (db_ok, redis_state) = tokio::join!(db_probe, redis_probe);
 
+    let redis_required = _utils::env_flags::env_flag("REDIS_REQUIRED");
     let (status_code, status) = if !db_ok {
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    } else if redis_state == Some(false) && redis_required {
+        // REDIS_REQUIRED=true 时所有令牌校验/刷新都 fail-closed；Redis 故障是
+        // 服务不可用，而不是「降级可用」。
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
     } else if redis_state == Some(false) {
         (StatusCode::OK, "degraded")
@@ -168,14 +225,14 @@ async fn probe_db(pg: &sea_orm::DatabaseConnection) -> bool {
 
 /// `PING` inside the probe deadline; any connection/command error is
 /// reported as `false`.
-async fn probe_redis(client: &redis::Client) -> bool {
+async fn probe_redis(pool: &_database::RedisPool) -> bool {
     let probe = async {
-        match client.get_multiplexed_async_connection().await {
-            Ok(mut conn) => redis::cmd("PING")
+        match pool.connection().await {
+            Some(mut conn) => redis::cmd("PING")
                 .query_async::<String>(&mut conn)
                 .await
                 .is_ok(),
-            Err(_) => false,
+            None => false,
         }
     };
     matches!(tokio::time::timeout(PROBE_TIMEOUT, probe).await, Ok(true))
@@ -184,7 +241,7 @@ async fn probe_redis(client: &redis::Client) -> bool {
 /// One-line access log + HTTP metrics for every request.
 ///
 /// Mounted outermost in [`super::router`] so the status it observes is the
-/// final one (including `TimeoutLayer` 408s and fallback 501s), and mounted
+/// final one (including `TimeoutLayer` 408s and fallback 404s), and mounted
 /// exactly once so no other layer duplicates the line.
 pub async fn access_log(request: Request, next: Next) -> Response {
     let started = Instant::now();
@@ -236,5 +293,70 @@ fn static_method_label(method: &axum::http::Method) -> &'static str {
         axum::http::Method::HEAD => "HEAD",
         axum::http::Method::OPTIONS => "OPTIONS",
         _ => "OTHER",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().expect("ip literal")
+    }
+
+    /// 部署网络判定（round-8 P3-01）：回环、RFC 1918、100.64/10、链路本地放行；
+    /// 公网 v4 与 v6 一律拒绝。
+    #[test]
+    fn deployment_network_covers_loopback_private_and_shared_ranges_only() {
+        for allowed in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.18.0.1",
+            "192.168.1.10",
+            "100.64.0.1",
+            "100.127.255.254",
+            "169.254.10.1",
+            "::1",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+        ] {
+            assert!(
+                is_deployment_network(ip(allowed)),
+                "{allowed} must be allowed"
+            );
+        }
+        for denied in [
+            "0.0.0.0",
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.32.0.1",
+            "2001:4860:4860::8888",
+            "2606:4700::1111",
+        ] {
+            assert!(
+                !is_deployment_network(ip(denied)),
+                "{denied} must be refused"
+            );
+        }
+    }
+
+    /// 代理头优先于 socket 对端；两者皆无（oneshot）时不限制。
+    #[test]
+    fn metrics_peer_prefers_the_proxy_header_and_skips_when_unknown() {
+        assert!(metrics_peer_allowed(None, Some(ip("127.0.0.1"))));
+        assert!(!metrics_peer_allowed(None, Some(ip("8.8.8.8"))));
+        // 反代在私网、真实客户端在公网：以真实客户端为准 → 拒绝。
+        assert!(!metrics_peer_allowed(
+            Some(ip("203.0.113.9")),
+            Some(ip("172.18.0.1"))
+        ));
+        assert!(metrics_peer_allowed(
+            Some(ip("10.0.0.5")),
+            Some(ip("172.18.0.1"))
+        ));
+        assert!(metrics_peer_allowed(None, None));
     }
 }

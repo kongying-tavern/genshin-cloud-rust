@@ -1,13 +1,16 @@
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use _utils::{impl_safe_operation, types::MarkerLinkageLinkAction};
+use _utils::impl_safe_operation;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "marker_linkage")]
-/// 可空性说明：旧库中 group_id / from_id / to_id / link_action / link_reverse
-/// 均为「可空 + DEFAULT 兜底」（'' / 0 / false）且无任何 NULL 数据实例（461 MB
-/// 备份扫描验证），因此实体保持非 Option（我们写入必填、读取安全）。
+/// 可空性说明：旧库中 `group_id` / `from_id` / `to_id` / `link_reverse` 虽可空
+/// 但均有 DEFAULT 兜底且历史样本无 NULL；`link_action` 对齐 Java 实体为可空自由
+/// 字符串（`Option<String>`）：能无损读取 Java 写入的任意自定义值（如 `"LINE"`）
+/// 与早期由本仓库写入的 NULL。写入侧对齐 Java
+/// `StrUtil.blankToDefault(linkAction, "")`——缺省/空白一律存空串，不写 NULL
+/// （见 `functions::api::marker_link::stored_link_action`）。
 pub struct Model {
     /// 乐观锁
     pub version: i64,
@@ -33,8 +36,8 @@ pub struct Model {
     /// 终止点点位 ID
     /// 会根据是否反向与 from_id 交换
     pub to_id: i64,
-    /// 关联操作类型
-    pub link_action: MarkerLinkageLinkAction,
+    /// 关联操作类型（自由字符串，可空，对齐 Java `String linkAction`）
+    pub link_action: Option<String>,
     /// 是否反向
     pub link_reverse: bool,
     /// 路线

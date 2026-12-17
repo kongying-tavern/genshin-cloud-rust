@@ -291,14 +291,20 @@ st, pr = call("DELETE", f"/api/item_common/delete", token=admin, body=[common_id
 print(f"  item_common delete: {st} {str(pr)[:80]}")
 st, pr = call("DELETE", f"/api/item/delete/{item_a}", token=admin)
 print(f"  item delete: {st}")
+# 图标引用守卫（本仓库有意偏离 Java）：复制到 reg_sub2 的那份物品仍引用 icon_a，
+# 此时删图标被拒绝（HTTP 200 + 业务文案），图标原样保留。
+st, pr = call("DELETE", f"/api/icon/delete/{icon_a}", token=admin)
+check("referenced icon delete refused",
+      st == 200 and isinstance(pr, dict) and pr.get("error") is True and "已被引用" in str(pr.get("message")),
+      f"st={st} {str(pr)[:160]}")
+st, pr = call("POST", f"/api/icon/get/single/{icon_a}", token=admin)
+check("referenced icon still there",
+      st == 200 and wrap_ok(pr) and (pr.get("data") or {}).get("id") == icon_a,
+      f"st={st} {str(pr)[:120]}")
 st, pr = call("DELETE", f"/api/item_type/delete/{it_child}", token=admin)
 print(f"  item_type child delete: {st}")
 st, pr = call("DELETE", f"/api/item_type/delete/{it_root}", token=admin)
 print(f"  item_type root delete: {st}")
-st, pr = call("DELETE", f"/api/icon/delete/{icon_a}", token=admin)
-print(f"  icon delete: {st}")
-st, pr = call("DELETE", f"/api/icon_type/delete/{itype}", token=admin)
-print(f"  icon_type delete: {st}")
 # recursive area delete: removes sub areas + their items/markers
 st, pr = call("DELETE", f"/api/area/{reg_root}", token=admin)
 check("recursive area delete 200", st == 200, f"st={st} {str(pr)[:120]}")
@@ -306,5 +312,10 @@ st, pr = call("POST", f"/api/area/get/{reg_root}", token=admin)
 check("area gone after delete", isinstance(pr, dict) and pr.get("error") is True, f"st={st} {str(pr)[:120]}")
 st, pr = call("POST", "/api/item/get/list", token=admin, body={"areaIdList": [reg_sub]})
 check("items in deleted area gone", wrap_ok(pr) and not paged_records(pr), f"st={st} {str(pr)[:150]}")
+# 引用它的物品随地区一起清掉后，图标才可以删
+st, pr = call("DELETE", f"/api/icon/delete/{icon_a}", token=admin)
+check("icon delete after references are gone", wrap_ok(pr) and pr.get("data") is True, f"st={st} {str(pr)[:120]}")
+st, pr = call("DELETE", f"/api/icon_type/delete/{itype}", token=admin)
+print(f"  icon_type delete: {st}")
 
 sys.exit(summary())

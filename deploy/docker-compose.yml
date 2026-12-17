@@ -17,20 +17,41 @@ services:
     environment:
       # 容器内监听 80（main.rs 默认 PORT=80）；宿主机端口由 .env 的 HOST_PORT 控制
       PORT: "80"
-      # Redis 走 compose 内网（服务名 gcs-redis）
-      REDIS_HOST: gcs-redis
-      REDIS_PORT: "6379"
+      # 默认走 compose 内网（服务名 gcs-redis）；在 .env 中设置 REDIS_HOST / REDIS_PORT 可覆盖为外部 Redis
+      REDIS_HOST: "${REDIS_HOST:-gcs-redis}"
+      REDIS_PORT: "${REDIS_PORT:-6379}"
     ports:
       - "${HOST_PORT:-8101}:80"
+    # 文件描述符上限（round-8 P2-01）：容器默认 soft limit 只有 1024，每条
+    # WebSocket 连接（Socket.IO / 裸 WS）与每个入站请求都占一个 fd，全局连接
+    # 上限 2048 在默认值下根本到不了。调到 65536 让连接上限与 nofile 解耦。
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    # 容器加固（round-9 P3）：服务只需要「监听端口 + 调外部 PG/Redis/MinIO」。
+    # 只读根文件系统挡住落盘型攻击（日志目录与 /tmp 走 tmpfs）；丢弃全部
+    # capability（bind 80 由镜像的 CAP_NET_BIND_SERVICE 或非 root 用户满足，
+    # 需要 root 的能力一概不给）；禁止提权。
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
-      gcs-redis:
-        condition: service_healthy
+        gcs-redis:
+            condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/.well-known/jwks.json"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
+    # 只读根文件系统下若还要用 LOG_DIR，把日志目录挂成可写卷后取消注释：
+    # volumes:
+    #   - ./logs:/var/log/genshin-cloud
     logging:
       driver: json-file
       options:
@@ -42,7 +63,17 @@ services:
     image: redis:7-alpine
     container_name: gcs-redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    # noeviction: 会话键（jwt:access/refresh）绝不能被缓存压力驱逐；binmd5
+    # 结果缓存另在应用侧限制单值体积（>2MiB 不写 Redis）。内存满时写失败由
+    # REDIS_REQUIRED=true 的 fail-closed 路径显式暴露，而不是静默踢人下线。
+    command: ["redis-server", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    # 容器加固（round-9 P3）：Redis 不需要任何 capability，也不需要写根文件系统
+    # （数据在具名卷里）。
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     # 仅供本机运维检查，不暴露公网
     ports:
       - "127.0.0.1:16379:6379"
@@ -56,4 +87,3 @@ services:
 
 volumes:
   gcs-redis-data:
-

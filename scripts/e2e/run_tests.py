@@ -36,6 +36,8 @@ from config import (  # noqa: E402
     VUE_URL,
     guarded_url,
     local_fetch,
+    oauth_basic_auth,
+    oauth_client_configured,
     open_state_log,
 )
 
@@ -112,6 +114,11 @@ def _api_headers() -> dict:
     and returns an Authorization bearer header. Otherwise returns an empty
     header set — the API tests then SKIP instead of treating 401/403 as a
     pass.
+
+    The login call itself carries the OAuth **client** credentials
+    (`Authorization: Basic`, OAUTH_CLIENT_ID / OAUTH_CLIENT_SECRET — Java
+    Spring OAuth2 contract): without a configured client the assertions SKIP
+    with an explicit reason rather than failing on the token endpoint's 401.
     """
     import os
 
@@ -122,6 +129,12 @@ def _api_headers() -> dict:
             "no E2E_USERNAME / E2E_PASSWORD configured — set them to run "
             "authenticated API assertions"
         )
+    if not oauth_client_configured():
+        raise SkipTest(
+            "no OAUTH_CLIENT_ID / OAUTH_CLIENT_SECRET configured — /oauth/token "
+            "requires OAuth client credentials (seed the matching "
+            "oauth_client_details row with scripts/seed_oauth_client.py)"
+        )
     body, content_type = _multipart_form({
         "grant_type": "password",
         "username": username,
@@ -130,7 +143,7 @@ def _api_headers() -> dict:
     req = urllib.request.Request(
         guarded_url(RUST_URL, "/oauth/token"),
         data=body,
-        headers={"Content-Type": content_type},
+        headers={"Content-Type": content_type, **oauth_basic_auth()},
     )
     with local_fetch(req, timeout=15) as resp:
         data = json.loads(resp.read().decode("utf-8"))

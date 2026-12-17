@@ -29,9 +29,10 @@ pub struct Model {
     /// IPv4
     pub ipv4: Option<String>,
     /// 设备状态
-    /// 0 = 正常（登录时登记/刷新）；非 0 = 禁用。OAuth access_policy 的
-    /// `dev:block_disallow_device` / `ip:block_disallow_ip` 策略按
-    /// `status != 0` 判定命中并拒绝登录（见 oauth.rs 的 check_access_policy）。
+    /// Java `DeviceStatusEnum`（DeviceStatusEnum.java:10-14）三态：
+    /// 0 = 未知（登录时登记的默认态）/ 1 = 有效（白名单，`pass_allow_*`
+    /// 只认它）/ 2 = 禁用（`block_disallow_*` 只拦它）。判定见 oauth.rs 的
+    /// `test_policy` / `judge_device_access`。
     pub status: i32,
     /// 上次登录时间
     pub last_login_time: Option<DateTime>,

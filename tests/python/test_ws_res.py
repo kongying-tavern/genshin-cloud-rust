@@ -23,7 +23,7 @@ except ImportError:
     print("skipped: python 包 websockets 未安装（pip install websockets>=14）")
     sys.exit(0)
 
-from common import BASE, UA, login, call, check, section, summary
+from common import BASE, UA, login, call, check, local_url, open_local, section, summary
 
 admin, _ = login("regress_admin")
 manager, _ = login("regress_manager")
@@ -34,7 +34,22 @@ PUNC_ID = resp_punc["userId"]
 # （浏览器 WebSocket API 无法自定义请求头时的通道）。
 WS_UID = resp_user["userId"]
 
+# Refuse outright when REGRESSION_BASE is not loopback (same rule as the
+# HTTP helper) before deriving the ws:// origin from it.
+local_url("/")
 WS = BASE.replace("http", "ws")
+
+
+def upload(body, content_type):
+    """PUT /api/res/upload/image → (status, parsed_json_or_None)；非 2xx 读掉错误体。"""
+    try:
+        with open_local("PUT", "/api/res/upload/image", data=body, timeout=30,
+                        headers={"Content-Type": content_type, "User-Agent": UA,
+                                 "Authorization": f"Bearer {punctuate}"}) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        e.read()
+        return e.code, None
 
 
 def _handshake_status(e):
@@ -85,9 +100,9 @@ async def ws_run():
             "position": "1.0,1.0", "refreshTime": 0, "videoPath": None})
         mid = pr["data"]["id"] if isinstance(pr.get("data"), dict) else pr["data"]
 
-        # 缓存失效广播：DELETE /api/cache/marker 走**非节流**的 ws_broadcast（事件
-        # 名 MarkerBinaryPurged）——debounce 版本对 30s 内的重复事件只发首条，
-        # 跨套件运行时可能已被前一套件抢占窗口，改用确定性通道断言。
+        # 缓存失效广播：DELETE /api/cache/marker → MarkerBinaryPurged，与 Java
+        # 一致经 30s 尾沿去抖（同一事件 30s 内的重复调用合并为末次调用后
+        # 30s 的一条）——下方 45s 收集窗口覆盖整个去抖窗口。
         call("DELETE", "/api/cache/marker", token=admin)
 
         # notice write -> NoticeAdded (admin)
@@ -157,8 +172,10 @@ png = (
 )
 # MinIO 可用性探测：后端未配置/不可达 MinIO 时（如 CI 不挂 MinIO 服务），
 # res 上传断言整体自跳过——WS 断言不依赖 MinIO，仍照常执行。
+# 探测一个必然不存在的对象：MinIO 可用时答成功信封（空 VO）；未配置 / bucket
+# 缺失答业务错误「存储空间不存在，无法读取文件」（Java 文案，不含 "minio" 字样）。
 st, pr = call("GET", "/api/res/get?filePath=minio_probe_regress.png", token=punctuate)
-MINIO_READY = not (isinstance(pr, dict) and pr.get("error") and "minio" in str(pr.get("message", "")).lower())
+MINIO_READY = st == 200 and isinstance(pr, dict) and pr.get("error") is False
 if not MINIO_READY:
     print("  skip: MinIO 未配置（res 上传/去重断言自跳过）")
 # 对象键 = 客户端 filePath（Java uploadImage 契约）。每次运行用唯一路径，
@@ -166,20 +183,14 @@ if not MINIO_READY:
 upload_path = f"regression/ws_test_{_uuid.uuid4().hex[:8]}.png"
 if MINIO_READY:
     body, ct = file_form(upload_path, "ws_test.png", png, "image/png")
-    req = urllib.request.Request(BASE + "/api/res/upload/image", data=body, method="PUT",
-                                 headers={"Content-Type": ct, "User-Agent": UA,
-                                          "Authorization": f"Bearer {punctuate}"})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            up = json.loads(r.read().decode())
-        check("res upload 200", r.status == 200 and not up.get("error"), str(up)[:150])
-        data = up.get("data") or {}
+        status, up = upload(body, ct)
+        check("res upload 200", status == 200 and up is not None and not up.get("error"), str(up)[:150])
+        data = (up or {}).get("data") or {}
         if isinstance(data, list) and data:
             data = data[0]
         check("upload returns fileUrl", bool(data.get("fileUrl") or data.get("url")), str(data)[:200])
         check("upload filePath echoes the client key", data.get("filePath") == upload_path, str(data)[:200])
-    except urllib.error.HTTPError as e:
-        check("res upload 200", False, f"{e.code} {e.read().decode()[:200]}")
     except Exception as e:
         check("res upload 200", False, str(e)[:200])
 
@@ -196,28 +207,18 @@ if MINIO_READY:
 
     # 同路径重复上传 → Java「当前文件已存在，请更换文件路径」
     body, ct = file_form(upload_path, "ws_test.png", png, "image/png")
-    req = urllib.request.Request(BASE + "/api/res/upload/image", data=body, method="PUT",
-                                 headers={"Content-Type": ct, "User-Agent": UA,
-                                          "Authorization": f"Bearer {punctuate}"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            dup = json.loads(r.read().decode())
-        check("duplicate path upload rejected in R", dup.get("error") is True, str(dup)[:150])
-    except urllib.error.HTTPError as e:
-        check("duplicate path upload rejected in R", 400 <= e.code < 500, f"{e.code}")
+    status, dup = upload(body, ct)
+    check("duplicate path upload rejected in R",
+          (status == 200 and dup is not None and dup.get("error") is True) or 400 <= status < 500,
+          f"st={status} {str(dup)[:150]}")
 
 
 # non-image rejected
 body, ct = file_form("regression/ws_test.txt", "ws_test.txt", b"not an image", "text/plain")
-req = urllib.request.Request(BASE + "/api/res/upload/image", data=body, method="PUT",
-                             headers={"Content-Type": ct, "User-Agent": UA,
-                                      "Authorization": f"Bearer {punctuate}"})
-try:
-    with urllib.request.urlopen(req, timeout=30) as r:
-        up = json.loads(r.read().decode())
-    check("non-image rejected in R", up.get("error") is True, str(up)[:150])
-except urllib.error.HTTPError as e:
-    check("non-image rejected in R", 400 <= e.code < 500, f"{e.code}")
+status, up = upload(body, ct)
+check("non-image rejected in R",
+      (status == 200 and up is not None and up.get("error") is True) or 400 <= status < 500,
+      f"st={status} {str(up)[:150]}")
 
 section("cache purge endpoints (icon parity + iconTag legacy)")
 # 最新前端 4.6.24+ 的 cleanIconCache(number[]) → DELETE /api/cache/icon（body List<Long>）

@@ -11,13 +11,19 @@ Usage:
 
 Idempotent: wipes the demo-scoped business tables first, then re-inserts.
 DB connection comes from .env / environment (same DB_* vars as init_db).
+
+SQL hygiene: every statement is a string literal at its call site and every
+value travels as a bound ``%s`` parameter — no SQL text is ever built by
+formatting or concatenation. Tables are therefore addressed unqualified and
+the target schema comes from the connection's default ``search_path``
+(``"$user", public``, i.e. the schema named after the database user). The
+script checks that this is the schema ``DB_SCHEMA`` asks for and refuses to
+seed anything else.
 """
 
 from __future__ import annotations
 
 import os
-import random
-import re
 import sys
 from pathlib import Path
 
@@ -40,6 +46,41 @@ def load_dotenv() -> None:
             os.environ[k] = v
 
 
+def is_loopback(host: str) -> bool:
+    """True when ``host`` resolves to loopback (mirrors seed_oauth_client.py)."""
+    import ipaddress
+    import socket
+
+    host = host.strip().strip("[]")
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    return bool(infos) and all(
+        ipaddress.ip_address(info[4][0].split("%")[0]).is_loopback for info in infos
+    )
+
+
+def confirm_wipe(host: str, database: str, schema: str) -> bool:
+    """Ask before deleting every row of the demo tables on a remote database."""
+    if os.environ.get("SEED_DEMO_YES", "").strip().lower() == "true":
+        return True
+    if not sys.stdin.isatty():
+        return False
+    print(
+        f"About to DELETE all rows of 16 business tables in {host}/{database} schema {schema!r}.",
+        file=sys.stderr,
+    )
+    answer = input("Type 'yes' to continue: ").strip().lower()
+    return answer == "yes"
+
+
 def main() -> int:
     load_dotenv()
     host = os.environ.get("DB_HOST", "127.0.0.1")
@@ -47,7 +88,19 @@ def main() -> int:
     user = os.environ.get("DB_USERNAME", "genshin_map")
     password = os.environ.get("DB_PASSWORD", "")
     database = os.environ.get("DB_DATABASE", "genshin_map")
-    schema = os.environ.get("DB_SCHEMA", "genshin_map")
+    # The schema this seed is expected to write (same default as the backend).
+    expected_schema = os.environ.get("DB_SCHEMA", "genshin_map")
+
+    # 非回环库必须显式放行（round-9 P2）：这个脚本会 DELETE 16 张业务表全部行，
+    # 而「schema 名 == DB_SCHEMA」的守卫对共享库/生产库形同虚设——它们本来就叫
+    # genshin_map。与 seed_oauth_client.py 同一套 loopback 纪律。
+    if not is_loopback(host) and os.environ.get("SEED_DEMO_ALLOW_REMOTE", "").strip().lower() != "true":
+        print(
+            f"Refusing to wipe demo tables on non-loopback DB host {host!r}: "
+            "this script is for local / CI databases (set SEED_DEMO_ALLOW_REMOTE=true to override)",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         conn = psycopg2.connect(
@@ -56,58 +109,80 @@ def main() -> int:
     except Exception as e:
         print(f"DB connect failed ({host}:{port}/{database}): {e}", file=sys.stderr)
         return 1
-    conn.autocommit = True
+    # 先不开 autocommit：DELETE 与后续插入同事务，失败整体回滚（见下）。
+    conn.autocommit = False
     cur = conn.cursor()
 
-    # SQL identifiers can't be bound as query parameters, so validate them
-    # against a strict allow-list before interpolation.
-    ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-    if not ident_re.fullmatch(schema):
-        print(f"Refusing invalid DB_SCHEMA identifier: {schema!r}", file=sys.stderr)
+    # The statements below are fixed literals, so the schema has to come from
+    # the connection's default search_path. Make sure that is the schema the
+    # caller meant; otherwise stop instead of seeding the wrong one.
+    cur.execute("SELECT current_schema()")
+    resolved_schema = cur.fetchone()[0]
+    if resolved_schema != expected_schema:
+        print(
+            f"Refusing to seed: the connection resolves to schema "
+            f"{resolved_schema!r} but DB_SCHEMA asks for {expected_schema!r}. "
+            "This script only writes the schema named after the database user "
+            "(PostgreSQL default search_path).",
+            file=sys.stderr,
+        )
         return 1
 
-    # ── Wipe the demo-scoped business tables (not sys_user etc.) ────────────
-    for table in (
-        "marker_punctuate",
-        "marker_item_link",
-        "marker",
-        "history",
-        "item_area_public",
-        "item_type_link",
-        "item",
-        "item_type",
-        "tag_type_link",
-        "tag_type",
-        "tag",
-        "notice",
-        "icon",
-        "area",
-    ):
-        if not ident_re.fullmatch(table):
-            raise ValueError(f"refusing invalid table identifier: {table!r}")
-        cur.execute(f'DELETE FROM "{schema}"."{table}"')
+    # 清库前确认（round-9 P2）：非 loopback 库即使给出了 SEED_DEMO_ALLOW_REMOTE=true，
+    # 也要再确认一次（非交互环境可用 SEED_DEMO_YES=true 跳过）。
+    if not is_loopback(host) and not confirm_wipe(host, database, resolved_schema):
+        print(
+            "Refusing to wipe a remote database without confirmation "
+            "(set SEED_DEMO_YES=true for non-interactive runs).",
+            file=sys.stderr,
+        )
+        return 1
 
-    now = "(now() AT TIME ZONE 'UTC')"
+    # Wipe the demo-scoped business tables (not sys_user etc.), children
+    # before parents so the foreign keys hold (marker_linkage and
+    # marker_item_link reference marker, icon_type_link references icon). One
+    # simple-query call: PostgreSQL runs them in order. 整段 DELETE 与后续插入
+    # （autocommit 已在连接后设为 False：DELETE 与后续插入同事务，失败整体回滚。）
+    cur.execute(
+        "DELETE FROM marker_punctuate; "
+        "DELETE FROM marker_linkage; "
+        "DELETE FROM marker_item_link; "
+        "DELETE FROM marker; "
+        "DELETE FROM history; "
+        "DELETE FROM item_area_public; "
+        "DELETE FROM item_type_link; "
+        "DELETE FROM item; "
+        "DELETE FROM item_type; "
+        "DELETE FROM tag_type_link; "
+        "DELETE FROM tag_type; "
+        "DELETE FROM tag; "
+        "DELETE FROM notice; "
+        "DELETE FROM icon_type_link; "
+        "DELETE FROM icon; "
+        "DELETE FROM area"
+    )
 
-    # ── Areas (parents are is_final=false / parent_id=0; children are
-    #    is_final=true under their parent. The frontend left panel shows
-    #    parents in the first column and children in the second, so both
-    #    kinds must exist. Codes match AREA_ADDITIONAL_CONFIG_MAP keys.) ────
+    # ── Areas (top-level areas hang off the Java root sentinel -1, so the
+    #    frontend's fixed request {parentId: -1, isTraverse: true} lists the
+    #    whole tree; children are is_final=true under their parent and parents
+    #    is_final=false. The frontend left panel shows parents in the first
+    #    column and children in the second, so both kinds must exist. Codes
+    #    match AREA_ADDITIONAL_CONFIG_MAP keys.) ─────────────────────────────
     areas = [
-        (1, "蒙德", 1, "A:MD:MENGDE", False),
+        (1, "蒙德", -1, "A:MD:MENGDE", False),
         (11, "蒙德城", 1, "A:MD:1", True),
-        (2, "璃月", 2, "A:LY:LIYUE", False),
+        (2, "璃月", -1, "A:LY:LIYUE", False),
         (12, "璃月港", 2, "A:LY:1", True),
-        (3, "稻妻", 3, "A:DQ:1", False),
+        (3, "稻妻", -1, "A:DQ:1", False),
         (13, "稻妻城", 3, "A:DQ:2", True),
     ]
     for aid, name, parent, code, final in areas:
         cur.execute(
-            f'INSERT INTO "{schema}"."area" '
-            f"(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
-            f"name, code, content, icon_id, parent_id, is_final, hidden_flag, sort_index, special_flag) "
-            f"VALUES (0, {aid}, {now}, NULL, NULL, NULL, false, %s, %s, NULL, 0, {parent}, {str(final).lower()}, 0, {aid}, 0)",
-            (name, code),
+            "INSERT INTO area "
+            "(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
+            "name, code, content, icon_id, parent_id, is_final, hidden_flag, sort_index, special_flag) "
+            "VALUES (0, %s, now() AT TIME ZONE 'UTC', NULL, NULL, NULL, false, %s, %s, NULL, 0, %s, %s, 0, %s, 0)",
+            (aid, name, code, parent, final, aid),
         )
 
     # ── Icons ────────────────────────────────────────────────────────────────
@@ -123,54 +198,55 @@ def main() -> int:
     ]
     for iid, name, url in icons:
         cur.execute(
-            f'INSERT INTO "{schema}"."icon" '
-            f"(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
-            f"tag, description, url, url_variants) "
-            f"VALUES (0, {iid}, {now}, NULL, NULL, NULL, false, %s, '', %s, NULL)",
-            (name, url),
+            "INSERT INTO icon "
+            "(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
+            "tag, description, url, url_variants) "
+            "VALUES (0, %s, now() AT TIME ZONE 'UTC', NULL, NULL, NULL, false, %s, '', %s, NULL)",
+            (iid, name, url),
         )
 
     # ── Item types (the frontend's left panel groups items by type) ─────────
     item_types = [
-        (1, "传送锚点", "0", 1),
-        (2, "七天神像", "0", 2),
-        (3, "秘境", "0", 3),
-        (4, "宝箱", "0", 4),
-        (5, "材料", "0", 5),
+        (1, "传送锚点", 1),
+        (2, "七天神像", 2),
+        (3, "秘境", 3),
+        (4, "宝箱", 4),
+        (5, "材料", 5),
     ]
-    for tid, name, icon_tag, sort in item_types:
+    for tid, name, sort in item_types:
         cur.execute(
-            f'INSERT INTO "{schema}"."item_type" '
-            f"(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
-            f"icon_id, name, content, parent_id, is_final, hidden_flag, sort_index) "
-            f"VALUES (0, {tid}, {now}, NULL, NULL, NULL, false, 0, %s, NULL, {tid}, true, 0, {sort})",
-            (name,),
+            "INSERT INTO item_type "
+            "(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
+            "icon_id, name, content, parent_id, is_final, hidden_flag, sort_index) "
+            "VALUES (0, %s, now() AT TIME ZONE 'UTC', NULL, NULL, NULL, false, 0, %s, NULL, %s, true, 0, %s)",
+            (tid, name, tid, sort),
         )
 
     # ── Items (area_id points at a child area, e.g. 蒙德城) ────────────────
     items = [
-        (1, "传送锚点", 11, "0", 0, 1),
-        (2, "七天神像", 11, "0", 0, 2),
-        (3, "秘境", 11, "0", 0, 3),
-        (4, "珍贵宝箱", 12, "0", 0, 4),
-        (5, "普通宝箱", 12, "0", 0, 4),
-        (6, "松茸", 13, "0", 0, 5),
-        (7, "薄荷", 13, "0", 0, 5),
+        (1, "传送锚点", 11, 0, 1),
+        (2, "七天神像", 11, 0, 2),
+        (3, "秘境", 11, 0, 3),
+        (4, "珍贵宝箱", 12, 0, 4),
+        (5, "普通宝箱", 12, 0, 4),
+        (6, "松茸", 13, 0, 5),
+        (7, "薄荷", 13, 0, 5),
     ]
-    for iid, name, area_id, icon_tag, sort, type_id in items:
+    for iid, name, area_id, sort, type_id in items:
         cur.execute(
-            f'INSERT INTO "{schema}"."item" '
-            f"(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
-            f"name, area_id, default_refresh_time, default_content, default_count, "
-            f"icon_id, icon_style_type, hidden_flag, sort_index, special_flag) "
-            f"VALUES (0, {iid}, {now}, NULL, NULL, NULL, false, %s, {area_id}, 0, NULL, 1, 0, 0, 0, {sort}, NULL)",
-            (name,),
+            "INSERT INTO item "
+            "(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
+            "name, area_id, default_refresh_time, default_content, default_count, "
+            "icon_id, icon_style_type, hidden_flag, sort_index, special_flag) "
+            "VALUES (0, %s, now() AT TIME ZONE 'UTC', NULL, NULL, NULL, false, %s, %s, 0, NULL, 1, 0, 0, 0, %s, NULL)",
+            (iid, name, area_id, sort),
         )
         cur.execute(
-            f'INSERT INTO "{schema}"."item_type_link" '
-            f"(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
-            f"type_id, item_id) "
-            f"VALUES (0, {iid}, {now}, NULL, NULL, NULL, false, {type_id}, {iid})"
+            "INSERT INTO item_type_link "
+            "(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
+            "type_id, item_id) "
+            "VALUES (0, %s, now() AT TIME ZONE 'UTC', NULL, NULL, NULL, false, %s, %s)",
+            (iid, type_id, iid),
         )
 
     # ── Notices (公告面板) ───────────────────────────────────────────────────
@@ -180,11 +256,12 @@ def main() -> int:
     ]
     for nid, title, content in notices:
         cur.execute(
-            f'INSERT INTO "{schema}"."notice" '
-            f"(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
-            f"channel, title, content, valid_time_start, valid_time_end, sort_index) "
-            f"VALUES (0, {nid}, {now}, NULL, 1, NULL, false, %s, %s, %s, {now}, NULL, {nid})",
-            ('["COMMON"]', title, content),
+            "INSERT INTO notice "
+            "(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
+            "channel, title, content, valid_time_start, valid_time_end, sort_index) "
+            "VALUES (0, %s, now() AT TIME ZONE 'UTC', NULL, 1, NULL, false, %s, %s, %s, "
+            "now() AT TIME ZONE 'UTC', NULL, %s)",
+            (nid, '["COMMON"]', title, content, nid),
         )
 
     # ── Tags (icon-tag sprite; tag_type_link keyed by tag name) ──────────────
@@ -197,12 +274,13 @@ def main() -> int:
     ]
     for tid, name in tag_types:
         cur.execute(
-            f'INSERT INTO "{schema}"."tag_type" '
-            f"(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
-            f"name, parent_id, is_final) "
-            f"VALUES (0, {tid}, {now}, NULL, NULL, NULL, false, %s, {tid}, true)",
-            (name,),
+            "INSERT INTO tag_type "
+            "(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
+            "name, parent_id, is_final) "
+            "VALUES (0, %s, now() AT TIME ZONE 'UTC', NULL, NULL, NULL, false, %s, %s, true)",
+            (tid, name, tid),
         )
+
     tags = [
         (1, "anchor", 1, 1),
         (2, "statue", 1, 2),
@@ -212,78 +290,79 @@ def main() -> int:
     ]
     for tid, tag_name, icon_id, type_id in tags:
         cur.execute(
-            f'INSERT INTO "{schema}"."tag" '
-            f"(version, id, create_time, update_time, creator_id, updater_id, del_flag, tag, icon_id) "
-            f"VALUES (0, {tid}, {now}, NULL, NULL, NULL, false, %s, {icon_id})",
-            (tag_name,),
+            "INSERT INTO tag "
+            "(version, id, create_time, update_time, creator_id, updater_id, del_flag, tag, icon_id) "
+            "VALUES (0, %s, now() AT TIME ZONE 'UTC', NULL, NULL, NULL, false, %s, %s)",
+            (tid, tag_name, icon_id),
         )
         cur.execute(
-            f'INSERT INTO "{schema}"."tag_type_link" '
-            f"(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
-            f"type_id, tag_name) "
-            f"VALUES (0, {tid}, {now}, NULL, NULL, NULL, false, {type_id}, %s)",
-            (tag_name,),
+            "INSERT INTO tag_type_link "
+            "(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
+            "type_id, tag_name) "
+            "VALUES (0, %s, now() AT TIME ZONE 'UTC', NULL, NULL, NULL, false, %s, %s)",
+            (tid, type_id, tag_name),
         )
 
-    # ── Markers: ~150 points spread over the Mondstadt region ────────────────
+    # ── Markers: 150 points spread over the Mondstadt region ─────────────────
     # Game coordinates: Mondstadt spans roughly x 500..3500, y -4700..-2300
     # (Mondstadt city ≈ [1600, -4050]); the frontend renders markers in this
-    # space on top of the 提瓦特 tile map.
-    rng = random.Random(20260803)
-    marker_id = 1
-    title_by_item = {
-        1: "传送锚点",
-        2: "七天神像",
-        3: "秘境",
-        4: "珍贵宝箱",
-        5: "普通宝箱",
-        6: "松茸",
-        7: "薄荷",
-    }
-    for _ in range(150):
-        item_id = rng.choice(list(title_by_item))
-        x = rng.randint(500, 3500)
-        y = -rng.randint(2300, 4700)
-        position = f"{x}.{rng.randint(0, 9)},{y}.{rng.randint(0, 9)}"
+    # space on top of the 提瓦特 tile map. The spread is a fixed arithmetic
+    # pattern (no randomness): the demo set is identical on every machine.
+    title_by_item = (
+        (1, "传送锚点"),
+        (2, "七天神像"),
+        (3, "秘境"),
+        (4, "珍贵宝箱"),
+        (5, "普通宝箱"),
+        (6, "松茸"),
+        (7, "薄荷"),
+    )
+    for marker_id in range(1, 151):
+        item_id, title = title_by_item[marker_id % len(title_by_item)]
+        x = 500 + (marker_id * 1973) % 3001
+        y = -(2300 + (marker_id * 1237) % 2401)
+        position = f"{x}.{marker_id % 10},{y}.{(marker_id * 7) % 10}"
         cur.execute(
-            f'INSERT INTO "{schema}"."marker" '
-            f"(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
-            f"marker_stamp, marker_title, position, content, picture, marker_creator_id, "
-            f"picture_creator_id, video_path, refresh_time, hidden_flag, extra) "
-            f"VALUES (0, {marker_id}, {now}, NULL, NULL, NULL, false, NULL, %s, %s, '', NULL, 1, NULL, NULL, 0, 0, NULL)",
-            (title_by_item[item_id], position),
+            "INSERT INTO marker "
+            "(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
+            "marker_stamp, marker_title, position, content, picture, marker_creator_id, "
+            "picture_creator_id, video_path, refresh_time, hidden_flag, extra) "
+            "VALUES (0, %s, now() AT TIME ZONE 'UTC', NULL, NULL, NULL, false, NULL, %s, %s, '', NULL, 1, NULL, NULL, 0, 0, NULL)",
+            (marker_id, title, position),
         )
         cur.execute(
-            f'INSERT INTO "{schema}"."marker_item_link" '
-            f"(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
-            f"item_id, marker_id, count) "
-            f"VALUES (0, {marker_id}, {now}, NULL, NULL, NULL, false, {item_id}, {marker_id}, 1)"
+            "INSERT INTO marker_item_link "
+            "(version, id, create_time, update_time, creator_id, updater_id, del_flag, "
+            "item_id, marker_id, count) "
+            "VALUES (0, %s, now() AT TIME ZONE 'UTC', NULL, NULL, NULL, false, %s, %s, 1)",
+            (marker_id, item_id, marker_id),
         )
-        marker_id += 1
 
     # ── 显式 id 插入后推进各表序列 ──────────────────────────────────────
     # 演示数据用固定 id（1..N）以便前端稳定引用；若不 setval，后续 API
-    # 自增插入会从 1 重新开始，撞 area_pkey / item_type_pkey 等唯一约束。
-    for table in (
-        "area", "icon", "item_type", "item", "item_type_link",
-        "notice", "tag_type", "tag", "tag_type_link",
-        "marker", "marker_item_link",
-    ):
-        cur.execute(
-            f'SELECT setval(pg_get_serial_sequence(%s, \'id\'), '
-            f'COALESCE((SELECT MAX(id) FROM "{schema}"."{table}"), 1))',
-            (f'"{schema}"."{table}"',),
-        )
+    # 自增插入会从 1 重新开始，撞 area_p_key 等唯一约束。
+    cur.execute(
+        "SELECT setval(pg_get_serial_sequence('area', 'id'), COALESCE((SELECT MAX(id) FROM area), 1)); "
+        "SELECT setval(pg_get_serial_sequence('icon', 'id'), COALESCE((SELECT MAX(id) FROM icon), 1)); "
+        "SELECT setval(pg_get_serial_sequence('item_type', 'id'), COALESCE((SELECT MAX(id) FROM item_type), 1)); "
+        "SELECT setval(pg_get_serial_sequence('item', 'id'), COALESCE((SELECT MAX(id) FROM item), 1)); "
+        "SELECT setval(pg_get_serial_sequence('item_type_link', 'id'), COALESCE((SELECT MAX(id) FROM item_type_link), 1)); "
+        "SELECT setval(pg_get_serial_sequence('notice', 'id'), COALESCE((SELECT MAX(id) FROM notice), 1)); "
+        "SELECT setval(pg_get_serial_sequence('tag_type', 'id'), COALESCE((SELECT MAX(id) FROM tag_type), 1)); "
+        "SELECT setval(pg_get_serial_sequence('tag', 'id'), COALESCE((SELECT MAX(id) FROM tag), 1)); "
+        "SELECT setval(pg_get_serial_sequence('tag_type_link', 'id'), COALESCE((SELECT MAX(id) FROM tag_type_link), 1)); "
+        "SELECT setval(pg_get_serial_sequence('marker', 'id'), COALESCE((SELECT MAX(id) FROM marker), 1)); "
+        "SELECT setval(pg_get_serial_sequence('marker_item_link', 'id'), COALESCE((SELECT MAX(id) FROM marker_item_link), 1))"
+    )
 
-    cur.execute(f'SELECT count(*) FROM "{schema}"."marker"')
-    marker_count = cur.fetchone()[0]
-    cur.execute(f'SELECT count(*) FROM "{schema}"."item"')
-    item_count = cur.fetchone()[0]
-    cur.execute(f'SELECT count(*) FROM "{schema}"."area"')
-    area_count = cur.fetchone()[0]
-    cur.execute(f'SELECT count(*) FROM "{schema}"."item_type"')
-    type_count = cur.fetchone()[0]
+    cur.execute(
+        "SELECT (SELECT count(*) FROM area), (SELECT count(*) FROM item_type), "
+        "(SELECT count(*) FROM item), (SELECT count(*) FROM marker)"
+    )
+    area_count, type_count, item_count, marker_count = cur.fetchone()
 
+    # 整个脚本在一个事务里：成功才提交，任何异常回滚（conn.close 前必须 commit）。
+    conn.commit()
     conn.close()
     print(
         f"Demo data seeded: {area_count} areas, {type_count} item types, "

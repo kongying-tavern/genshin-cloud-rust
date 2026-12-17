@@ -27,6 +27,22 @@ use _utils::{
 /// 每槽位历史条数上限（Java `saveArchive`：槽位已满时挤掉最旧一次备份）
 const MAX_HISTORY_PER_SLOT: usize = 5;
 
+/// 单条存档的体积上限（字节，round-8 P3-08）。此前只受全局 16 MiB 请求体限制：
+/// 5 槽 × 5 条历史 × 16 MiB ≈ 400 MiB/用户，且每次保存都整列读写。1 MiB 是
+/// 线上最大单条存档（约 3 KB）的三百余倍，正常存档远不会碰到；超过按业务
+/// 错误拒绝（Java 无此上限——登记偏离）。
+pub const MAX_ARCHIVE_ENTRY_BYTES: usize = 1024 * 1024;
+
+/// 校验单条存档体积（纯函数便于单测）。
+fn check_archive_size(archive: &str) -> Result<()> {
+    if archive.len() > MAX_ARCHIVE_ENTRY_BYTES {
+        return Err(
+            DomainError::Business("存档内容超过大小上限（1 MiB），请精简后再试".into()).into(),
+        );
+    }
+    Ok(())
+}
+
 /// 存档历史条目（`data` 数组元素），最新在前。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ArchiveEntry {
@@ -136,25 +152,31 @@ fn extract_archive(body: &serde_json::Value) -> String {
 }
 
 /// Get the latest archive for a given slot index.
-/// 最新存档即 1 号历史记录（`data` 数组首条）。
+/// 最新存档即 1 号历史记录（`data` 数组首条）。槽位不存在按 Java
+/// `getLastArchive`（SysUserArchiveService.java:48-55）报业务错误
+/// 「存档不存在」（不再返回 data:null）。
 pub async fn do_get_last(
     db: &DatabaseConnectionMap,
     _auth: AuthInfo,
     user_id: i64,
     slot_index: i64,
-) -> Result<CommonResponse<Option<SysArchiveVo>>> {
+) -> Result<CommonResponse<SysArchiveVo>> {
     let db = &db.pg_conn;
     let slot_index = i32::try_from(slot_index).map_err(|_| anyhow!("slot_index out of range"))?;
     let row = find_slot_row(db, user_id, slot_index).await?;
-    let Some(row) = row else {
-        return Ok(CommonResponse::new(Ok(None)));
-    };
-    let latest = parse_entries(&row.data).first().map(|e| entry_to_vo(e, 1));
+    let row = row.ok_or_else(|| DomainError::Business("存档不存在".into()))?;
+    // 空历史在 Java 侧是 IndexOutOfBounds 崩溃路径（getArchiveVo(1) 取首条），
+    // 不复刻崩溃：与「槽位不存在」同一业务文案收敛。
+    let latest = parse_entries(&row.data)
+        .first()
+        .map(|e| entry_to_vo(e, 1))
+        .ok_or_else(|| DomainError::Business("存档不存在".into()))?;
     Ok(CommonResponse::new(Ok(latest)))
 }
 
 /// Get all history archives for a given slot index.
-/// 返回单个 `SysArchiveSlotVo`（Java `getSlot`；槽位不存在报错同 Java 语义）。
+/// 返回单个 `SysArchiveSlotVo`（Java `getSlot`，SysUserArchiveService.java:62-68；
+/// 槽位不存在的文案是「存档不存在」，不是「槽位不存在」）。
 pub async fn do_get_history(
     db: &DatabaseConnectionMap,
     _auth: AuthInfo,
@@ -165,7 +187,7 @@ pub async fn do_get_history(
     let slot_index = i32::try_from(slot_index).map_err(|_| anyhow!("slot_index out of range"))?;
     let row = find_slot_row(db, user_id, slot_index)
         .await?
-        .ok_or_else(|| DomainError::Business("槽位不存在".into()))?;
+        .ok_or_else(|| DomainError::Business("存档不存在".into()))?;
     Ok(CommonResponse::new(Ok(row_to_slot_vo(row))))
 }
 
@@ -206,14 +228,15 @@ pub async fn do_get_all_history(
 
 /// Save (put) an archive to a slot.
 ///
-/// 同一 `user_id + slot_index` 最多保留一行：
-/// - 首次保存：插入槽位行，`data = [entry]`；
-/// - 再次保存：向 `data` 数组头部插入新条目（Java `saveArchive` 的
-///   `add(0, ...)`），与最新一条一致时不写入并返回 false（RBoolean 契约），
-///   超过上限挤掉最旧一条。
+/// Java 有两条独立通路（SysUserArchiveController）：
+/// - `PUT /{slot_index}/{name}` = `createSlotAndSaveArchive`：槽位已存在 →
+///   业务错误「槽位下标冲突，请重新选择下标」（SysUserArchiveService.java:94-95）；
+/// - `POST /save/{slot_index}` = `saveArchive`：向既有槽位的 `data` 数组头部
+///   插入新条目（`add(0, ...)`），与最新一条一致时不写入并返回 false
+///   （RBoolean 契约），超过上限挤掉最旧一条。
 ///
 /// 请求体为任意 JSON：前端直接上传存档 JSON 字符串；兼容
-/// `{time, archive, historyIndex}` 包装体。`name`（PUT 端点）非空时顺带更新槽位名。
+/// `{time, archive, historyIndex}` 包装体。
 pub async fn do_save(
     db: &DatabaseConnectionMap,
     auth: AuthInfo,
@@ -230,6 +253,7 @@ pub async fn do_save(
         i32::try_from(slot_index).map_err(|_| anyhow!("slot_index out of range"))?;
     let db = &db.pg_conn;
     let archive = extract_archive(&body);
+    check_archive_size(&archive)?;
     let now = Utc::now().naive_utc();
     // time 字段使用毫秒级数字时间戳（服务端时间，不信任客户端传入）
     let entry = ArchiveEntry {
@@ -239,6 +263,10 @@ pub async fn do_save(
 
     match find_slot_row(db, user_id, slot_index).await? {
         Some(row) => {
+            // PUT（createSlotAndSaveArchive）：槽位已存在即冲突，Java 不做覆盖
+            if name.is_some() {
+                return Err(DomainError::Business("槽位下标冲突，请重新选择下标".into()).into());
+            }
             let mut entries = parse_entries(&row.data);
             // 幂等去重（Java saveArchive / 前端 RBoolean 契约）：与该槽位
             // 最新一条存档内容一致时不写入，返回 false。
@@ -251,13 +279,11 @@ pub async fn do_save(
 
             let mut am: archive_model::ActiveModel = row.into();
             am.data = Set(serde_json::to_value(&entries)?);
-            if let Some(n) = name.filter(|n| !n.is_empty()) {
-                am.name = Set(Some(n));
-            }
-            // 审计字段：修改时设置 update 组（update_time 由 before_save 钩子刷新）
+            // （此分支 name 恒为 None：带 name 的 PUT 在上面按冲突拒绝）
+            // 审计字段：修改时设置 update 组（update_time 由 update_safety 刷新）
             am.updater_id = Set(Some(user_id));
             am.update_time = Set(Some(now));
-            archive_model::Entity::update_safety(am)?.exec(db).await?;
+            archive_model::Entity::update_safety_strict(am, db).await?;
         },
         None => {
             let am = archive_model::ActiveModel {
@@ -299,7 +325,7 @@ pub async fn do_rename_by_slot(
     am.name = Set(Some(new_name));
     // 审计字段：修改时设置 update 组
     am.updater_id = Set(Some(auth.info.id));
-    archive_model::Entity::update_safety(am)?.exec(db).await?;
+    archive_model::Entity::update_safety_strict(am, db).await?;
     Ok(CommonResponse::new(Ok(true)))
 }
 
@@ -331,7 +357,7 @@ pub async fn do_restore_slot(
     // 审计字段：修改时设置 update 组
     am.updater_id = Set(Some(auth.info.id));
     am.update_time = Set(Some(now));
-    archive_model::Entity::update_safety(am)?.exec(db).await?;
+    archive_model::Entity::update_safety_strict(am, db).await?;
     Ok(CommonResponse::new(Ok(entry_to_vo(&removed, 1))))
 }
 
@@ -369,4 +395,24 @@ pub async fn do_delete_slot(
         .exec(db)
         .await?;
     Ok(CommonResponse::new(Ok(true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 单条存档体积上限（round-8 P3-08）：恰好等于上限通过，超出 1 字节即业务错误。
+    #[test]
+    fn archive_entry_size_cap_accepts_the_boundary_and_rejects_one_byte_more() {
+        let at_cap = "x".repeat(MAX_ARCHIVE_ENTRY_BYTES);
+        assert!(check_archive_size(&at_cap).is_ok());
+        let over = "x".repeat(MAX_ARCHIVE_ENTRY_BYTES + 1);
+        let err = check_archive_size(&over).expect_err("one byte over the cap is rejected");
+        assert!(
+            err.chain()
+                .any(|cause| cause.downcast_ref::<DomainError>().is_some()),
+            "the rejection is a domain (business) error: {err:#}"
+        );
+        assert!(check_archive_size("").is_ok());
+    }
 }

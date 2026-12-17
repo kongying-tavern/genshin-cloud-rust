@@ -1,10 +1,7 @@
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use _utils::{
-    impl_safe_operation,
-    types::{SysActionLogExtra, SystemActionLogAction},
-};
+use _utils::impl_safe_operation;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Deserialize, Serialize)]
 #[sea_orm(table_name = "sys_action_log")]
@@ -31,13 +28,19 @@ pub struct Model {
     pub ipv4: Option<String>,
     /// 设备编码
     pub device_id: String,
-    /// 操作名
-    pub action: SystemActionLogAction,
+    /// 操作名：自由字符串（Java 实体 `String action`）。共享库里有其它系统写入的
+    /// 动作（如 `DSP_ISSUE`），按枚举解码会让整页列表失败；本仓库自己只写
+    /// `"LOGIN"`（`SystemActionLogAction::Login`）。
+    pub action: String,
     /// 是否发生错误
     pub is_error: bool,
-    /// 附加信息
+    /// 附加信息：任意 JSON 对象（Java `SysActionLog.extraData` 是
+    /// `Map<String, Object>`，`MBPJsonObjectTypeHandler` 不做结构校验）。共享库
+    /// 里有 Java 网关写入的 `DSP_ISSUE` 记录（`{"sign","exp","traceTag"}`），
+    /// 按强类型解码会让含该记录的整页列表失败；本仓库自己写登录日志时写入
+    /// Java 形态的 `{"accessPaths":[{policy, passed}]}`。
     #[sea_orm(column_type = "Json")]
-    pub extra_data: Option<SysActionLogExtra>,
+    pub extra_data: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, EnumIter, DeriveRelation)]

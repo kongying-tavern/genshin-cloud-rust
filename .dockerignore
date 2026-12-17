@@ -34,10 +34,9 @@ scripts/*
 tests/docker/
 _site/
 PLAN.md
-CHANGELOG.md
 README.md
 LICENSE
-celestia-devtools.just
+.just/
 justfile
 deny.toml
 .editorconfig

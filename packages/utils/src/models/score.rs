@@ -34,6 +34,7 @@ pub struct ScoreDataRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScoreSample {
+    #[serde(serialize_with = "crate::models::marker::jackson::serialize_ms")]
     pub time: f64,
     pub score: f64,
 }

@@ -59,11 +59,20 @@ jobs:
       - name: Run integration tests
         run: cargo test --workspace --tests --no-fail-fast
 
-  # DB-backed integration tests. Provisions Postgres + Redis services and
-  # runs the `*_db` test binaries: user_db / api_db / res_db / redis_cache_db
-  # (the last needs the Redis service below). Tests self-skip when GCS_TEST_DB
-  # is unset, so this job is the only place that actually exercises them.
-  # Mirrors tests/docker/docker-compose.e2e.yml credentials.
+  # DB-backed integration tests. Provisions Postgres + Redis services and runs
+  # the twelve binaries listed below (user_db, api_db, redis_cache_db,
+  # write_integrity_db, write_validation, oauth_client_db, system_contract_db,
+  # tag_domain, score_parity_test, marker_create_validation, login_policy_db,
+  # migration_chain_test)
+  # with GCS_TEST_DB=1
+  # and GCS_TEST_REDIS=1 (both fail closed:
+  # Postgres or Redis connection failures panic instead of silently skipping).
+  # `res_db` is intentionally excluded here because this job provisions no
+  # MinIO service and `res_db` fails closed when MinIO is missing under
+  # GCS_TEST_DB=1; run `res_db` locally against the full compose stack with
+  # MinIO (tests/docker/docker-compose.e2e.yml, also used by the
+  # tests/python/README.md workflow). Mirrors docker-compose.e2e.yml
+  # credentials.
   integration:
     name: DB integration
     runs-on: ubuntu-latest
@@ -83,11 +92,10 @@ jobs:
           --health-timeout 3s
           --health-retries 10
 
-      # redis_cache_db needs a reachable Redis: the backend only wires its
-      # redis_conn when REDIS_HOST/REDIS_PORT resolve (see
-      # tests/rust/tests/redis_cache_db_test.rs and REDIS_HOST/REDIS_PORT in
-      # the job env below). Healthcheck mirrors the redis service in
-      # tests/docker/docker-compose.e2e.yml.
+      # redis_cache_db and api_db's OAuth session assertions need a reachable
+      # Redis (enforced by GCS_TEST_REDIS: "1" below; the backend wires
+      # redis_conn via REDIS_HOST/REDIS_PORT). Healthcheck mirrors the redis
+      # service in tests/docker/docker-compose.e2e.yml.
       redis:
         image: redis:7-alpine
         ports:
@@ -100,13 +108,19 @@ jobs:
 
     env:
       GCS_TEST_DB: "1"
+      GCS_TEST_REDIS: "1"
+      # 专用测试 schema（round-10 N-07）：`*_db` 测试会 DROP/CREATE 表，而默认
+      # 回退的 `genshin_map` 正是线上共享 schema 的名字。门禁要求 schema 以
+      # `gcs_test` / `migchain` 开头，这里显式声明，避免「CI 配错库名就删真实表」。
+      DB_SCHEMA: gcs_test_ci
       DB_USERNAME: genshin_map
       DB_PASSWORD: genshin_map
       DB_DATABASE: genshin_map
       # Loopback-reachable via the service port mappings above; same values
-      # as docker-compose.e2e.yml (also the backend's defaults, spelled out
-      # here so the redis wiring is visible).
-      REDIS_HOST: localhost
+      # as docker-compose.e2e.yml and the backend's defaults, spelled out
+      # here so the Postgres and Redis wiring is visible.
+      DB_HOST: 127.0.0.1
+      REDIS_HOST: 127.0.0.1
       REDIS_PORT: "6379"
 
     steps:
@@ -128,7 +142,10 @@ jobs:
           key: ubuntu-cargo-sources-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Run DB-backed tests
-        run: cargo test -p genshin-cloud-tests --test user_db --test api_db --test res_db --test redis_cache_db --test write_integrity_db --no-fail-fast
+        # migration_chain runs the whole `Migrator` chain (up → idempotent up →
+        # down) in a throwaway schema and asserts the result against the same
+        # drift check `init_db --check` runs (round-8 P3-10).
+        run: cargo test -p genshin-cloud-tests --test user_db --test api_db --test redis_cache_db --test write_integrity_db --test write_validation --test oauth_client_db --test system_contract_db --test tag_domain --test score_parity_test --test marker_create_validation --test login_policy_db --test migration_chain_test --no-fail-fast
 
   # Live-API python regression (tests/python): provisions Postgres + Redis +
   # MinIO-free, runs the migrations, seeds the regress_* accounts over HTTP (the
@@ -167,16 +184,24 @@ jobs:
           --health-retries 10
 
     env:
+      DB_HOST: 127.0.0.1
       DB_USERNAME: genshin_map
       DB_PASSWORD: genshin_map
       DB_DATABASE: genshin_map
-      REDIS_HOST: localhost
+      REDIS_HOST: 127.0.0.1
       REDIS_PORT: "6379"
       JWT_SECRET: ci-e2e-throwaway-secret-not-a-real-credential-0123456789
       PORT: "8101"
       # CI 一次性容器内的回归口令（明显假值，敏感信息红线 §8 允许）。
       REGRESSION_PASSWORD: regress-pw-ci-only-12345
-      REGRESSION_SUITES: test_a_auth.py,test_b_base.py,test_c_marker.py,test_d_link.py,test_g_user.py,test_ws_res.py
+      # /oauth/token 的客户端鉴权（Java Spring OAuth2 契约）所需的一次性客户端
+      # 凭据（明显假值）：seed_oauth_client.py 在迁移之后写入匹配的
+      # oauth_client_details 行，回归套件与 seed_accounts.py 以 Basic 头携带。
+      OAUTH_CLIENT_ID: parity-e2e-client
+      OAUTH_CLIENT_SECRET: parity-e2e-client-secret-ci-only
+      # test_ws_socketio.py exercises the Socket.IO channel at its default `/ws`
+      # context (WS_SOCKETIO_PATH unset, WS_AUTH_REQUIRED default true).
+      REGRESSION_SUITES: test_a_auth.py,test_b_base.py,test_c_marker.py,test_d_link.py,test_g_user.py,test_ws_res.py,test_ws_socketio.py
 
     steps:
       - name: Checkout code
@@ -201,8 +226,11 @@ jobs:
         with:
           python-version: '3.13'
 
+      # aiohttp: the async python-socketio client's websocket transport is built
+      # on it (test_ws_socketio.py); python-socketio alone only brings the sync
+      # websocket-client, which the asyncio client cannot use.
       - name: Install python deps
-        run: pip install "websockets>=14" "python-socketio>=5" psycopg2-binary
+        run: pip install "websockets>=14" "python-socketio>=5" "aiohttp>=3" psycopg2-binary
 
       - name: Build server (debug)
         run: cargo build -p _router --bin _router
@@ -216,7 +244,16 @@ jobs:
           INIT_ADMIN_PASSWORD: ${{ env.REGRESSION_PASSWORD }}
         run: cargo run --bin init_db
 
+      # /oauth/token 现在要求 OAuth 客户端凭据：迁移建出 oauth_client_details
+      # 之后写入 CI 用的假客户端（{noop} 编码，仅限一次性容器库）。
+      - name: Seed OAuth client
+        run: python scripts/seed_oauth_client.py
+
       - name: Seed demo data
+        # 非交互环境跳过「清库确认」：CI 的库是一次性容器，DB_HOST 是回环地址，
+        # 脚本的 loopback 守卫已经保证了它不会指向外部库。
+        env:
+          SEED_DEMO_YES: "true"
         run: python scripts/seed_demo.py
 
       - name: Start server
@@ -241,11 +278,10 @@ jobs:
         if: failure()
         run: tail -n 400 server.log
 
-  # Commit-message linting lives in commit-msg.yml (standalone workflow).
-  # It used to be inlined here as a job with the required-check context name
-  # "Commit Message Lint / Lint commit messages"; commit-msg.yml's job carries
-  # that exact name (GitHub registers check runs under the job name alone),
-  # so branch protection stays green with only the standalone workflow.
+  # Commit-message and PR-title linting live in commit-msg-lint.yml and
+  # pr-title-check.yml. Both have been `workflow_dispatch`-only since
+  # 2026-11-06 and are not required checks; the same linter runs locally via
+  # `celestia-devtools commit-msg-lint check`.
 
   secrets-scan:
     name: Secrets Scan
@@ -256,8 +292,20 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Trufflehog Secrets Scan
+      # 两道扫描（round-9 P2）：`--only-verified` 只报「已被外部服务验证为活」
+      # 的凭据，PEM 私钥、内网地址、未验证的 token 一律不报——而 AGENTS.md §8
+      # 要求的是「任何真实凭据都不得入库」。这里保留 verified 作为活凭据门禁，
+      # 再补一遍全树 `filesystem` 扫描（含 unknown 结果）覆盖非可验证形态。
+      - name: Trufflehog Secrets Scan (verified)
         uses: trufflesecurity/trufflehog@c85580b712841eda4c53bc28fc6ace6100e8c16c # v3.99.4
         with:
           path: .
           extra_args: --only-verified
+
+      - name: Trufflehog Secrets Scan (whole tree, unverified included)
+        run: |
+          docker run --rm -v "$PWD:/p" trufflesecurity/trufflehog:3.99.4 \
+            filesystem /p --results=verified,unknown --no-update || status=$?
+          # 只有「发现结果」才算失败（退出码 183）；其余非零码视为环境性问题。
+          if [ "${status:-0}" = "183" ]; then exit 1; fi
+          exit 0

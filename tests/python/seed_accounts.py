@@ -5,8 +5,13 @@ Uses the admin account (INIT_ADMIN_* / seed defaults) to create one
 invitation per target role, then consumes each invitation with the shared
 REGRESSION_PASSWORD. Idempotent: existing invitations/users are skipped.
 
+``/oauth/token`` requires OAuth **client** credentials: set
+``OAUTH_CLIENT_ID`` / ``OAUTH_CLIENT_SECRET`` and seed the matching
+``oauth_client_details`` row first (``scripts/seed_oauth_client.py``).
+
 Usage:
-    REGRESSION_PASSWORD=... python tests/python/seed_accounts.py
+    REGRESSION_PASSWORD=... OAUTH_CLIENT_ID=... OAUTH_CLIENT_SECRET=... \
+        python tests/python/seed_accounts.py
 """
 import json
 import os
@@ -17,7 +22,7 @@ import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from common import BASE, UA, PASSWORD, call, login, multipart
+from common import BASE, PASSWORD, UA, basic_auth, call, login, multipart, oauth_client_ready, open_local
 
 # (username, role_id) —— role 对照见 README 的种子账号表。
 TARGETS = [
@@ -30,10 +35,36 @@ TARGETS = [
 ]
 
 
+def _admin_token(uname: str, upass: str) -> str:
+    """Password-grant login with the OAuth client credentials (Basic header).
+
+    Raises ``urllib.error.HTTPError`` on any non-2xx answer (wrong admin
+    credentials **or** failed client authentication).
+    """
+    body, ct = multipart({"grant_type": "password", "username": uname, "password": upass})
+    with open_local(
+        "POST",
+        "/oauth/token",
+        data=body,
+        headers={"Content-Type": ct, "User-Agent": UA, **basic_auth()},
+        timeout=20,
+    ) as r:
+        return json.loads(r.read().decode())["access_token"]
+
+
 def main() -> int:
     if not PASSWORD:
         print("skipped: set REGRESSION_PASSWORD")
         return 0
+    if not oauth_client_ready():
+        # 口令已配置而客户端凭据缺失 = 配置不完整（不是「无需运行」）：明确失败，
+        # 避免套件因全员登录 401 而看起来像后端回归。
+        print(
+            "error: set OAUTH_CLIENT_ID and OAUTH_CLIENT_SECRET — /oauth/token requires "
+            "OAuth client credentials; seed the matching row with scripts/seed_oauth_client.py",
+            file=sys.stderr,
+        )
+        return 1
     # 管理员通道：CI 用 init_db 的 INIT_ADMIN_* 播种 regress_admin（邀请码
     # 通道明确拒绝授予 admin 角色）；本地 dev 库通常是 admin/admin123。
     admin_candidates = [
@@ -44,12 +75,7 @@ def main() -> int:
     admin = None
     for uname, upass in admin_candidates:
         try:
-            body, ct = multipart({"grant_type": "password", "username": uname, "password": upass})
-            req = urllib.request.Request(
-                BASE + "/oauth/token", data=body, headers={"Content-Type": ct, "User-Agent": UA}
-            )
-            with urllib.request.urlopen(req, timeout=20) as r:
-                admin = json.loads(r.read().decode())["access_token"]
+            admin = _admin_token(uname, upass)
             print(f"  admin channel: {uname}")
             break
         except urllib.error.HTTPError:
@@ -58,7 +84,12 @@ def main() -> int:
             print(f"cannot reach {BASE}: {e.reason}")
             return 1
     if admin is None:
-        print("admin login failed for every candidate; seed an admin with init_db (INIT_ADMIN_*)")
+        print(
+            "admin login failed for every candidate; seed an admin with init_db (INIT_ADMIN_*). "
+            "HTTP 401 with a {error, message, path, status, timestamp} body means the OAuth "
+            "CLIENT authentication failed: OAUTH_CLIENT_ID / OAUTH_CLIENT_SECRET must match an "
+            "oauth_client_details row (scripts/seed_oauth_client.py)."
+        )
         return 1
     ok = True
     for username, role in TARGETS:
@@ -71,8 +102,10 @@ def main() -> int:
         if st == 200 and record:
             print(f"  {username}: already seeded — skip")
             continue
+        # 新建邀请时请求里的 code 不被采纳：Java 以新实体落库并按
+        # `sign1-sign2-uuid` 签名生成，Rust 对齐；码一律从 update 响应里读。
         st, pr = call("POST", "/system/invitation/update", token=admin, body={
-            "code": f"seed_{username}", "username": username,
+            "code": "", "username": username,
             "roleId": role, "remark": "regression seed", "accessPolicy": [],
         })
         if not (st == 200 and isinstance(pr, dict) and not pr.get("error")):
@@ -83,8 +116,13 @@ def main() -> int:
                 print(f"  {username}: invitation create failed st={st} {msg}")
             ok = False
             continue
+        code = ((pr.get("data") or {}).get("code")) if isinstance(pr.get("data"), dict) else None
+        if not code:
+            print(f"  {username}: invitation create returned no code: {str(pr)[:150]}")
+            ok = False
+            continue
         st, pr = call("POST", "/system/invitation/consume", token=admin, body={
-            "code": f"seed_{username}", "username": username,
+            "code": code, "username": username,
             "password": PASSWORD, "nickname": f"{username} nick",
         })
         if st == 200 and isinstance(pr, dict) and not pr.get("error"):

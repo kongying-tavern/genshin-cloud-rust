@@ -108,4 +108,32 @@ async fn rotated_keys_stay_verifiable_and_published() {
         .n()
         .clone();
     assert_eq!(modulus(&keys[1]), expected_old_n, "v2 = historical key");
+
+    // 5) Tokens signed through the Rust signing path carry the JWS header
+    //    `kid` of the key that signed them (v1 = current). RFC 7515 §4.1.4:
+    //    the published JWKS has kids, so the JWS header must reference the
+    //    same kid for kid-based key selection. The Rust verification path
+    //    keeps working (it must not depend on the kid being absent).
+    //    评测 P3（report2.txt #275）：RS256 头缺 kid——修复前 `Header::new`
+    //    不带 kid，头断言在未修复代码上失败。
+    let signed = _utils::jwt::generate_token(
+        now,
+        42,
+        uuid::Uuid::new_v4(),
+        "access",
+        chrono::Duration::days(1),
+    )
+    .await
+    .expect("sign current token");
+    let header = jsonwebtoken::decode_header(&signed).expect("decode header");
+    assert_eq!(header.alg, Algorithm::RS256);
+    assert_eq!(
+        header.kid.as_deref(),
+        Some("genshin-cloud-rsa-v1"),
+        "the signing header must carry the current key's kid"
+    );
+    let claims = _utils::jwt::verify_token(&signed)
+        .await
+        .expect("kid-bearing token still verifies via the Rust path");
+    assert_eq!(claims.sub, 42);
 }
