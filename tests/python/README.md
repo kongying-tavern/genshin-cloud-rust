@@ -24,7 +24,7 @@
 
 1. **数据库**：`docker compose -f tests/docker/docker-compose.e2e.yml up -d`
 
-起本地 Postgres + MinIO + Redis，或把后端指向 dev 库。注意：少数断言
+起本地 Postgres + MinIO（后端不需要 Redis），或把后端指向 dev 库。注意：少数断言
 依赖 dev 量级的数据形状（如 beta 专属 doc 分页、`marker_doc` 多分页、
 area 列表非空），全新空库上会以「数据不足」的形式失败——属预期。
 

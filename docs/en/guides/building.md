@@ -9,7 +9,7 @@ variables, the local docker-compose stack, and how CI mirrors the same steps.
 | --- | --- | --- |
 | Rust (stable) | Compiles the workspace. | Pinned by `rust-toolchain.toml` (stable + `rustfmt` + `clippy`). Edition 2024, MSRV 1.94 (`rust-version` in the root `Cargo.toml`; `sqlx` 0.9 needs 1.94). |
 | [`just`](https://github.com/casey/just) | Task runner; the recommended entry point. | `justfile` optionally imports `./.just/celestia-devtools.just` (staged via `just fetch`). |
-| Docker + `docker-compose` | Local Postgres, Redis, MinIO. | Use `dev.compose.yml` (or `tests/docker/docker-compose.e2e.yml` for DB tests). |
+| Docker + `docker-compose` | Local Postgres, MinIO. | Use `dev.compose.yml` (or `tests/docker/docker-compose.e2e.yml` for DB tests). |
 | `celestia-devtools` (Python) | Commit-msg hook + markdown formatting. | From [celestia-island/celestia-devtools](https://github.com/celestia-island/celestia-devtools). Install once with `pip install git+https://github.com/celestia-island/celestia-devtools.git` (or clone + `pip install -e .`). Shared recipes are staged into the gitignored `.just/celestia-devtools.just` (never committed); refresh with `just fetch` or `celestia-devtools init --force`. |
 
 The TLS stack is `rustls` with the **ring** provider only — no `aws-lc-rs` /
@@ -61,12 +61,6 @@ DB_USERNAME=genshin_map
 DB_PASSWORD=genshin_map
 DB_DATABASE=genshin_map
 
-# Redis
-REDIS_HOST=127.0.0.1
-REDIS_PORT=6379
-# REDIS_USERNAME=          # optional
-# REDIS_PASSWORD=          # optional
-
 # MinIO (S3-compatible)
 MINIO_BASE_URL=http://localhost:9000
 MINIO_ACCESS_KEY=genshin_cloud
@@ -77,8 +71,8 @@ MINIO_SECRET_KEY=genshin_cloud
 ```
 
 `JWT_SECRET` is required — the process refuses to start without it
-(generate with `openssl rand -base64 48`). `DB_HOST` and `REDIS_HOST` fall
-back to the loopback address `127.0.0.1` shown above rather than to
+(generate with `openssl rand -base64 48`). `DB_HOST` falls back to the
+loopback address `127.0.0.1` shown above rather than to
 `localhost`: on Windows `localhost` resolves to `::1` first, and a Docker
 Desktop port published on IPv4 only makes that connection hang until the
 connect timeout instead of falling back. MinIO access/secret keys are
@@ -117,7 +111,8 @@ encoded — local and CI only. Production client rows are documented in
 
 ## Local docker-compose stack
 
-`dev.compose.yml` brings up the three stateful services the backend needs.
+`dev.compose.yml` brings up the two stateful services the backend needs (token
+sessions live in the Postgres schema, `SESSION_STORE=pg`; no Redis).
 This is **not** a production configuration.
 
 ```bash
@@ -127,25 +122,28 @@ docker-compose -f dev.compose.yml up -d
 | Service | Container | Port | Credentials |
 | --- | --- | --- | --- |
 | PostgreSQL | `test-postgres` | `5432` | `genshin_map` / `genshin_map` / `genshin_map` (user/pass/db) |
-| Redis | `test-redis` | `6379` | no auth |
 | MinIO | `test-minio` | `9000` (S3), `9001` (console) | `genshin_cloud` / `genshin_cloud` |
 
-On startup the backend auto-creates the `images` and `bz2doc` MinIO buckets
-with a public `s3:GetObject` policy if they do not yet exist.
+On startup the backend provisions the `images` and `bz2doc` MinIO buckets: a
+missing bucket is created with a public `s3:GetObject` policy, and a bucket that
+already exists gets that policy applied only when it has none at all. An
+existing policy is never overwritten (a warning is logged when it does not
+grant anonymous reads), and policy problems on an existing bucket never
+disable uploads. Buckets that exist before the first start — e.g. restored with
+`mc mirror` from another object store — therefore get the policy as well. Any
+S3-compatible store (MinIO, RustFS, …) works; point `MINIO_BASE_URL` at it.
 
 ## Real-DB integration tests
 
 DB-backed tests in `tests/rust/` skip when `GCS_TEST_DB` is unset and **fail
 closed** (panic on Postgres connection failure) once `GCS_TEST_DB` is set.
-Redis-backed tests (`redis_cache_db`, `api_db` OAuth session checks) likewise
-fail closed when `GCS_TEST_REDIS` is set and degrade with a notice when unset.
-`res_db` requires MinIO under `GCS_TEST_DB` (run locally against
-`tests/docker/docker-compose.e2e.yml`; excluded from CI). When running multiple
-local worktrees in parallel, give each runner an **exclusive `DB_SCHEMA`** (the
-tests drop and recreate tables in that schema) **and an exclusive Redis
-instance** (BinaryMD5 results live in hard-coded Redis DB `1` under
-`binmd5:result:{epoch}:…`, see `packages/database/src/lib.rs`). On Windows,
-keep `DB_HOST` / `REDIS_HOST` on `127.0.0.1` rather than `localhost`.
+Neither the backend nor the tests need Redis (token sessions and the archive
+caches are in Postgres / in-process). `res_db` requires MinIO under
+`GCS_TEST_DB` (run locally against `tests/docker/docker-compose.e2e.yml`;
+excluded from CI). When running multiple local worktrees in parallel, give
+each runner an **exclusive `DB_SCHEMA`** (the tests drop and recreate tables in
+that schema). On Windows, keep `DB_HOST` on `127.0.0.1` rather than
+`localhost`.
 
 **Test-schema guard**: with `GCS_TEST_DB` set, `DB_SCHEMA` must start with
 `gcs_test` or `migchain` (otherwise it may drop the real `genshin_map` /
@@ -155,17 +153,15 @@ keep `DB_HOST` / `REDIS_HOST` on `127.0.0.1` rather than `localhost`.
 The CI `DB integration` job runs twelve DB-backed binaries in one invocation,
 alphabetically, against the same database (`api_db`, `login_policy_db`,
 `marker_create_validation`, `migration_chain_test`, `oauth_client_db`,
-`redis_cache_db`, `score_parity_test`, `system_contract_db`, `tag_domain`,
+`score_parity_test`, `session_store_db`, `system_contract_db`, `tag_domain`,
 `user_db`, `write_integrity_db`, `write_validation`). Two rules keep a suite sound in
 that order: if your suite seeds through an auto-increment id after a suite
 that used explicit ids, align the sequence to `max(id) + 1` yourself
 (`write_validation` and `marker_create_validation` do this for `sys_user` /
 `marker`, the tables `api_db` seeds explicitly without advancing the
 sequence), and never rely on a table another binary happens to
-create (`redis_cache_db` uses the `area` table `api_db` creates) — create it
-yourself. Re-running in the same schema needs a fresh schema and a flushed
-Redis first: the suites leave rows, sequence state and epoch-keyed result
-caches behind.
+create — create it yourself. Re-running in the same schema needs a fresh
+schema first: the suites leave rows and sequence state behind.
 
 ## CI
 
@@ -175,7 +171,7 @@ GitHub Actions mirrors the local `just ci` flow and adds repo hygiene under
 | Workflow | What it does |
 | --- | --- |
 | `rust.yml` | On push/PR to `master`: `Build & Check` (`cargo fmt --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace --release`) plus `MSRV check` against the `rust-version` declared in the root `Cargo.toml`. Uses `dtolnay/rust-toolchain` + `sccache`. |
-| `test.yml` | Multi-OS matrix (`Test (ubuntu-latest)`, `Test (windows-latest)`) running `--lib`, `--bins`, and `--tests`; `DB integration` with Postgres + Redis (`GCS_TEST_DB=1 GCS_TEST_REDIS=1`, explicit `DB_HOST` / `REDIS_HOST = 127.0.0.1` and `DB_SCHEMA=gcs_test_ci`, running twelve binaries: `user_db`, `api_db`, `redis_cache_db`, `write_integrity_db`, `write_validation`, `oauth_client_db`, `system_contract_db`, `tag_domain`, `score_parity_test`, `marker_create_validation`, `login_policy_db`, `migration_chain_test` — excluding `res_db`); `Python e2e` live-API regression; and `Secrets Scan` (`trufflehog`). |
+| `test.yml` | Multi-OS matrix (`Test (ubuntu-latest)`, `Test (windows-latest)`) running `--lib`, `--bins`, and `--tests`; `DB integration` with Postgres (`GCS_TEST_DB=1`, explicit `DB_HOST = 127.0.0.1` and `DB_SCHEMA=gcs_test_ci`, running twelve binaries: `user_db`, `api_db`, `write_integrity_db`, `write_validation`, `oauth_client_db`, `system_contract_db`, `tag_domain`, `score_parity_test`, `marker_create_validation`, `login_policy_db`, `migration_chain_test`, `session_store_db` — excluding `res_db`); `Python e2e` live-API regression; and `Secrets Scan` (`trufflehog`). |
 | `commit-msg-lint.yml` | Manual `workflow_dispatch`-only (since the 2026-11-06 trigger policy); lints a PR's commits by PR number with `celestia-devtools`. |
 | `pr-title-check.yml` | Manual `workflow_dispatch`-only (since the 2026-11-06 trigger policy); checks PR title gitmoji format on demand. |
 | `deny.yml` | `cargo-deny` advisories/licenses/sources check on push/PR plus a weekly scheduled sweep for newly disclosed advisories. |

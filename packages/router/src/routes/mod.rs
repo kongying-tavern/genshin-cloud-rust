@@ -1,5 +1,6 @@
 mod api;
 mod cdn;
+pub mod dsp;
 // observability 公开给 HTTP 层测试：不启动二进制时也能安装 Prometheus
 // recorder 并通过 oneshot 断言 /health 与 /metrics 的形状。
 pub mod observability;
@@ -95,8 +96,8 @@ pub fn status_error(code: u16, message: impl Into<String>) -> RouteError {
 ///    原文案，Java `RestException` 契约）；`BadRequest(msg)` → 真实 400 +
 ///    R 包装；`Forbidden(msg)` → 真实 403 + R 包装。
 /// 2. **内部错误类型**：链上任一层可 downcast 为 `sea_orm::DbErr` /
-///    `redis::RedisError` / `reqwest::Error` / `std::io::Error` /
-///    `minio::s3::error::Error` —— 记完整错误链日志，向客户端返回通用
+///    `reqwest::Error` / `std::io::Error` / `minio::s3::error::Error` ——
+///    记完整错误链日志，向客户端返回通用
 ///    「请求失败」（Java 同文案），不泄露 SQL / 连接 / 存储等内部细节。
 /// 3. **兜底**：既非领域错误也非内部类型（未迁移到 `DomainError` 的
 ///    角落）→ 保持旧行为，`route_error(原文)` 返回最外层文案。
@@ -136,7 +137,6 @@ pub fn internal_error<E: Into<anyhow::Error>>(e: E) -> RouteError {
 fn chain_contains_internal(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause.downcast_ref::<sea_orm::DbErr>().is_some()
-            || cause.downcast_ref::<redis::RedisError>().is_some()
             || cause.downcast_ref::<reqwest::Error>().is_some()
             || cause.downcast_ref::<std::io::Error>().is_some()
             || cause.downcast_ref::<minio::s3::error::Error>().is_some()
@@ -253,6 +253,11 @@ pub async fn router(db: SharedDb) -> Result<Router> {
     // 也要能渲染 /metrics）。
     observability::init_metrics();
 
+    // DSP（数据防护）启动期装配：读 `DSP_*` 并校验，不合法直接拒绝启动
+    // （发生在 main 绑端口之前）。关闭时 `/dsp/verify` 不注册，`/dsp/*` 落到
+    // 下方 `classify_unmatched_path` 的公开前缀 404。
+    let dsp_enabled = dsp::install()?.is_some();
+
     // 中间件顺序（自外向内；每层只看得见其内侧产生的响应，`Router::layer`
     // 只作用于调用之前已注册的路由）：
     //   access_log → chunked_json → date_header → 禁缓存三件套 → 安全头 ×4
@@ -262,13 +267,20 @@ pub async fn router(db: SharedDb) -> Result<Router> {
     // 内侧，因而对它们可见。在 `router()` 返回之后由组合根追加的层（如
     // Socket.IO）与服务级预检拦截 + `Allow` 规整（[`service`]）位于
     // access_log 之外。
-    let ret = Router::new()
+    let routed = Router::new()
         // `/oauth/token` 用 `any` 接住所有方法：Java 先在过滤器层做客户端鉴权，
         // 鉴权通过后才由端点对非允许方法返回 405（见 `system::oauth::oauth`）。
         .route("/oauth/token", any(system::oauth::oauth))
         .route("/.well-known/jwks.json", get(jwks))
         .route("/health", get(observability::health))
-        .route("/metrics", get(observability::metrics))
+        .route("/metrics", get(observability::metrics));
+    // DSP 校验接口只在启用时注册（handler 免鉴权，安全边界是第二段 HMAC）。
+    let routed = if dsp_enabled {
+        routed.merge(dsp::verify_router())
+    } else {
+        routed
+    };
+    let ret = routed
         .nest("/system", system::router().await?)
         .route("/ws/{user_id}", get(ws::ws_handler))
         // The domain endpoints live under /api/* (Java contract — the
@@ -363,9 +375,10 @@ pub(crate) enum UnmatchedPath {
     /// `GET /login`、`GET /login/` 均回 403）。兜底前先跑与提取器同源的鉴权
     /// （缺头 401/403，无效令牌 401），令牌有效后再返回 api-core 侧的 MVC 404。
     RoutedProtected,
-    /// 网关路由且无需 Bearer 鉴权的路径：`/v3`、`/swagger-ui` 为前缀路由；
-    /// `/oauth/token`、`/oauth/authorize`、`/oauth/check_token` 为 EXACT 精确
-    /// 路由（Spring `Path=` 精确模式只多容忍一个尾斜杠），更深的子路径
+    /// 网关路由且无需 Bearer 鉴权的路径：`/v3`、`/swagger-ui`、`/dsp` 为前缀
+    /// 路由（`/dsp/**` 在 pass-filter 内，DSP 关闭时 api-core 无映射，同样回
+    /// MVC 404）；`/oauth/token`、`/oauth/authorize`、`/oauth/check_token` 为
+    /// EXACT 精确路由（Spring `Path=` 精确模式只多容忍一个尾斜杠），更深的子路径
     /// （`/oauth/token/extra`）网关未配置路由，归 [`UnmatchedPath::Unrouted`]。
     /// 命中时直达 api-core 侧 MVC 404（带三条独立 `Vary` 与 `Date`）。
     RoutedPublic,
@@ -396,7 +409,10 @@ pub(crate) fn classify_unmatched_path(path: &str) -> UnmatchedPath {
     /// 受网关过滤器保护、但按 EXACT 精确路径路由的（`/login` 不在
     /// pass-filter 内：无 token 回 403 而非直达 api-core）。
     const PROTECTED_EXACT: [&str; 1] = ["/login"];
-    const PUBLIC_ROUTED_PREFIXES: [&str; 2] = ["/v3", "/swagger-ui"];
+    /// `/dsp`：DSP 校验接口的前缀（Java 网关 `- id: dsp, Path=/dsp/**` +
+    /// pass-filter `/dsp/**`）。DSP 关闭时本仓库不注册 `/dsp/verify`，未命中
+    /// 后按此归类回 api-core 式 404，与 Java 上「无 mapping」的形态一致。
+    const PUBLIC_ROUTED_PREFIXES: [&str; 3] = ["/v3", "/swagger-ui", "/dsp"];
     // Java 网关按 EXACT 精确路径路由、且落在 pass-filter `/oauth/**` 内的三条
     // （实测：`/oauth/token/extra` 未路由回网关 404）。
     const PUBLIC_ROUTED_EXACT: [&str; 3] =
@@ -431,9 +447,9 @@ pub(crate) fn classify_unmatched_path(path: &str) -> UnmatchedPath {
 ///   401 / 403 空体、无效令牌给 401 空体，均标 `GatewayGenerated`、无 `Date` /
 ///   `Vary`）；认证通过后才返回 api-core 侧的 Spring MVC 404（`message: ""`，
 ///   带三条独立 `Vary` 与 `Date`，chunked）；
-/// - 其余已路由公开路径（`/v3`、`/swagger-ui` 为前缀路由；`/oauth/token`、
-///   `/oauth/authorize`、`/oauth/check_token` 为 EXACT 精确路由，仅路径本身或
-///   恰好多一个尾斜杠）：直接返回上述 api-core 404；
+/// - 其余已路由公开路径（`/v3`、`/swagger-ui`、`/dsp` 为前缀路由；
+///   `/oauth/token`、`/oauth/authorize`、`/oauth/check_token` 为 EXACT 精确
+///   路由，仅路径本身或恰好多一个尾斜杠）：直接返回上述 api-core 404；
 /// - 未路由路径（`/`、`/does-not-exist`、`/oauth/does-not-exist`、
 ///   `/login/callback`、`/api-does-not-exist` 等）：直接返回网关 WebFlux 404
 ///   （`message: null`，标 `GatewayGenerated`、无 `Date` / `Vary`、保留

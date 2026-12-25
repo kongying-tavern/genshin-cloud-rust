@@ -3,12 +3,10 @@
 //! Three pieces live here, all root-mounted next to `/.well-known/jwks.json`:
 //!
 //! - `GET /health` — liveness/readiness probe for orchestrators and load
-//!   balancers. It runs `SELECT 1` against the configured Postgres pool and,
-//!   when Redis is configured, a `PING`; both probes are bounded by
-//!   [`PROBE_TIMEOUT`] so a dead dependency can never hang the probe. Redis
-//!   is treated as optional (the backend degrades gracefully when it is
-//!   unset), so its absence is reported as `"redis": null` rather than a
-//!   failure.
+//!   balancers. It runs `SELECT 1` against the configured Postgres pool and
+//!   pings the session store; both probes are bounded by [`PROBE_TIMEOUT`]
+//!   so a dead dependency can never hang the probe. The session store is
+//!   reported as `"sessionStore": {"kind", "ok"}`.
 //! - `GET /metrics` — Prometheus text exposition. Counters/histograms are
 //!   emitted through the `metrics` facade and rendered by
 //!   `metrics-exporter-prometheus`; the recorder is installed once per
@@ -174,28 +172,32 @@ pub async fn metrics(ExtractIP(proxy_ip): ExtractIP, req: Request) -> Response {
 ///
 /// Response shapes:
 /// - DB down: `503 {"status":"unavailable","db":false,...}`
-/// - Redis configured but down: `200 {"status":"degraded",...}`（REDIS_REQUIRED=true
-///   时为 `503 {"status":"unavailable",...}`）
-/// - Redis not configured: `200 {"status":"ok","db":true,"redis":null}`
-/// - all good: `200 {"status":"ok","db":true,"redis":true}`
+/// - 会话存储（`SESSION_STORE`）required 但探针失败：`503 {"status":"unavailable",...}`
+///   （PG 实现恒 required）——所有令牌校验 / 刷新都 fail-closed，存储故障是
+///   服务不可用，不是「降级可用」
+/// - 会话存储非 required 且不可达：`200 {"status":"degraded",...}`
+/// - all good: `200 {"status":"ok","db":true,"sessionStore":{"kind":...,"ok":true}}`
 pub async fn health(State(db): State<SharedDb>) -> Response {
     let db_probe = async { probe_db(&db.pg_conn).await };
-    let redis_probe = async {
-        match db.redis_conn.as_ref() {
-            Some(pool) => Some(probe_redis(pool).await),
-            None => None,
-        }
+    let session_probe = async {
+        let store = db.token_store.clone();
+        let required = store.required();
+        let kind = store.kind();
+        let ok = matches!(
+            tokio::time::timeout(PROBE_TIMEOUT, store.ping()).await,
+            Ok(Ok(()))
+        );
+        (kind, ok, required)
     };
-    let (db_ok, redis_state) = tokio::join!(db_probe, redis_probe);
+    let (db_ok, (store_kind, store_ok, store_required)) = tokio::join!(db_probe, session_probe);
 
-    let redis_required = _utils::env_flags::env_flag("REDIS_REQUIRED");
     let (status_code, status) = if !db_ok {
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
-    } else if redis_state == Some(false) && redis_required {
-        // REDIS_REQUIRED=true 时所有令牌校验/刷新都 fail-closed；Redis 故障是
-        // 服务不可用，而不是「降级可用」。
+    } else if !store_ok && store_required {
+        // 会话存储 required 却不可达 = 所有令牌校验 / 刷新 fail-closed，是服务
+        // 不可用，不是「降级可用」。
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
-    } else if redis_state == Some(false) {
+    } else if !store_ok {
         (StatusCode::OK, "degraded")
     } else {
         (StatusCode::OK, "ok")
@@ -206,7 +208,7 @@ pub async fn health(State(db): State<SharedDb>) -> Response {
         axum::Json(json!({
             "status": status,
             "db": db_ok,
-            "redis": redis_state,
+            "sessionStore": {"kind": store_kind, "ok": store_ok},
         })),
     )
         .into_response()
@@ -221,21 +223,6 @@ async fn probe_db(pg: &sea_orm::DatabaseConnection) -> bool {
         tokio::time::timeout(PROBE_TIMEOUT, pg.execute_unprepared("SELECT 1")).await,
         Ok(Ok(_))
     )
-}
-
-/// `PING` inside the probe deadline; any connection/command error is
-/// reported as `false`.
-async fn probe_redis(pool: &_database::RedisPool) -> bool {
-    let probe = async {
-        match pool.connection().await {
-            Some(mut conn) => redis::cmd("PING")
-                .query_async::<String>(&mut conn)
-                .await
-                .is_ok(),
-            None => false,
-        }
-    };
-    matches!(tokio::time::timeout(PROBE_TIMEOUT, probe).await, Ok(true))
 }
 
 /// One-line access log + HTTP metrics for every request.

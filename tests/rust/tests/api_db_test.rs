@@ -4,13 +4,12 @@
 //! Also covers the OAuth session chain end-to-end: login issuance (token_type/
 //! jti payload contract + Java userId/userRoles response fields), refresh
 //! rotation (GETDEL replay protection), anonymous client-credentials tokens,
-//! and revocation (do_kick_out). Redis-semantic assertions are gated through
-//! `oauth_redis_conn`: CI's `DB integration` job provisions Postgres + Redis
-//! and sets `GCS_TEST_DB=1` and `GCS_TEST_REDIS=1`, so missing/unreachable
-//! Redis fails closed there. When `GCS_TEST_REDIS` is unset and Redis is
-//! unreachable, `oauth_redis_conn` logs a skip notice and falls back to the
-//! soft-degradation branches (DB-fallback parse, non-rotating refresh, no-op
-//! kick).
+//! Also covers the OAuth session chain end-to-end: login issuance (token_type/
+//! jti payload contract + Java userId/userRoles response fields), refresh
+//! rotation (atomic single-use claim, replay protection), anonymous
+//! client-credentials tokens, and revocation (do_kick_out). Session
+//! assertions go through the `TokenStore` port (`SESSION_STORE`, PostgreSQL in
+//! CI's `DB integration` job), so the same assertions hold for every backend.
 //!
 //! Same `GCS_TEST_DB` gate as `user_db_test` (fail-closed when set, skips when
 //! unset). Upgrades the e2e smoke checks
@@ -59,7 +58,6 @@ use _utils::{
         IconStyleType, SystemUserRole, auth::OauthScopeType,
     },
 };
-use redis::AsyncCommands;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
     ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, Schema,
@@ -280,110 +278,6 @@ fn stub_anonymous_auth() -> AuthInfo {
     auth
 }
 
-/// Obtain a live Redis connection for the OAuth session assertions.
-///
-/// When `GCS_TEST_REDIS` is set (as in CI's `DB integration` job, which
-/// provisions Postgres + Redis), a missing or unreachable Redis panics
-/// (fail-closed) so Redis-semantic assertions cannot silently degrade. When
-/// `GCS_TEST_REDIS` is unset, logs a notice and returns `None` so local runs
-/// without Redis can still exercise the degraded branches. A PING probe is
-/// needed because the degraded `RedisPool::Client` variant hands back a
-/// lazily-established manager: `redis_conn` is `Some` as long as the URL
-/// parses, even with no server behind it.
-async fn oauth_redis_conn() -> Option<redis::aio::ConnectionManager> {
-    let map = map().await?;
-    let require_redis = std::env::var("GCS_TEST_REDIS").is_ok();
-    let client = match map.redis_conn.as_ref() {
-        Some(c) => c,
-        None if require_redis => {
-            panic!("GCS_TEST_REDIS is set, but Redis client is not configured (redis_conn is None)")
-        },
-        None => {
-            eprintln!(
-                "skipped: Redis is not configured (set GCS_TEST_REDIS=1 with a reachable Redis to require it)"
-            );
-            return None;
-        },
-    };
-    let mut conn = match client.connection().await {
-        Some(c) => c,
-        None if require_redis => {
-            panic!("GCS_TEST_REDIS is set, but Redis connection failed")
-        },
-        None => {
-            eprintln!("skipped: Redis connection failed; set GCS_TEST_REDIS=1 to require Redis");
-            return None;
-        },
-    };
-    if let Err(e) = redis::cmd("PING").query_async::<String>(&mut conn).await {
-        if require_redis {
-            panic!("GCS_TEST_REDIS is set, but Redis PING failed: {e}");
-        }
-        eprintln!("skipped: Redis PING failed ({e}); set GCS_TEST_REDIS=1 to require Redis");
-        return None;
-    }
-    Some(conn)
-}
-
-/// 独立 Redis 客户端：与 `_database::connect_db_map` 同一 URL 形态（db 1 +
-/// 可选凭据），但不经过共享 [`MAP`]。
-///
-/// 共享 `MAP` 的连接池归属「首个使用它的测试」的 tokio runtime：那个测试
-/// 先结束、runtime 被拆除后，另一个测试再取连接就会撞 `A Tokio 1.x context
-/// was found, but it is being shutdown`。集成测试的每个 `#[tokio::test]` 各
-/// 起一个 runtime，所以不共用 `MAP` 的探针测试必须自持连接，才能与主测试
-/// 并行排队时保持确定。
-fn standalone_redis_client() -> Option<redis::Client> {
-    let require_redis = std::env::var("GCS_TEST_REDIS").is_ok();
-    let host = std::env::var("REDIS_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port = std::env::var("REDIS_PORT")
-        .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-        .unwrap_or(6379);
-    let username = std::env::var("REDIS_USERNAME").unwrap_or_default();
-    let auth = match std::env::var("REDIS_PASSWORD") {
-        Ok(p) => format!("{username}:{p}@"),
-        Err(_) => format!("{username}@"),
-    };
-    match redis::Client::open(format!("redis://{auth}{host}:{port}/1")) {
-        Ok(c) => Some(c),
-        Err(e) if require_redis => {
-            panic!("GCS_TEST_REDIS is set, but the Redis URL is invalid: {e}")
-        },
-        Err(e) => {
-            eprintln!("skipped: invalid Redis URL ({e}); set GCS_TEST_REDIS=1 to require Redis");
-            None
-        },
-    }
-}
-
-/// 独立 Redis 连接 + PING 校验，错误语义与 [`oauth_redis_conn`] 一致
-/// （`GCS_TEST_REDIS` 设置时 fail-closed，否则 skip）。
-async fn standalone_redis_conn() -> Option<(redis::Client, redis::aio::MultiplexedConnection)> {
-    let require_redis = std::env::var("GCS_TEST_REDIS").is_ok();
-    let client = standalone_redis_client()?;
-    let mut conn = match client.get_multiplexed_async_connection().await {
-        Ok(c) => c,
-        Err(e) if require_redis => {
-            panic!("GCS_TEST_REDIS is set, but Redis connection failed: {e}")
-        },
-        Err(e) => {
-            eprintln!(
-                "skipped: Redis connection failed ({e}); set GCS_TEST_REDIS=1 to require Redis"
-            );
-            return None;
-        },
-    };
-    if let Err(e) = redis::cmd("PING").query_async::<String>(&mut conn).await {
-        if require_redis {
-            panic!("GCS_TEST_REDIS is set, but Redis PING failed: {e}");
-        }
-        eprintln!("skipped: Redis PING failed ({e}); set GCS_TEST_REDIS=1 to require Redis");
-        return None;
-    }
-    Some((client, conn))
-}
-
 #[tokio::test]
 async fn area_and_item_doc_business_assertions() {
     // Gate before generating the 2048-bit RSA key so skipped runs (GCS_TEST_DB
@@ -418,12 +312,6 @@ async fn area_and_item_doc_business_assertions() {
     unsafe {
         std::env::set_var("JWT_RSA_PRIVATE_KEY_PEM", rsa_pem);
         std::env::set_var("JWT_SECRET", "integration-test-secret");
-        // Pin OAuth degradation to soft mode: with Redis down, login/parse/
-        // refresh must keep working via the fallback branches, which is what
-        // the no-Redis assertion branches below exercise. (Without this pin,
-        // a host running with REDIS_REQUIRED=true + no Redis would fail-closed
-        // and break the degraded-branch assertions.)
-        std::env::set_var("REDIS_REQUIRED", "false");
     }
 
     let db = &map.pg_conn;
@@ -471,9 +359,10 @@ async fn area_and_item_doc_business_assertions() {
     )
     .await
     .expect("recreate area + item + marker + punctuate tables");
-    // The tables were just rebuilt, so any archive page set left in Redis by an
-    // earlier run (a persistent local Redis keeps `binmd5:result:*` for an hour)
-    // describes data that no longer exists. Bump the epoch once here so the
+    // The tables were just rebuilt, so any archive page set still cached by this
+    // process from an earlier run describes data that no longer exists. Bump the
+    // epoch once here so the first md5 assertion below computes from this run's
+    // fixtures.
     // first md5 assertion below computes from this run's fixtures.
     binary_doc::invalidate_all(map).await;
 
@@ -1537,11 +1426,10 @@ async fn area_and_item_doc_business_assertions() {
 
     // ── Assertion 10: oauth login issuance ──────────────────────────────────
     // JWT payload contract: access/refresh carry distinct jti + token_type
-    // claims, the response exposes the Java-contract userId/userRoles, and
-    // Redis (when reachable) holds the paired session keys. Each group uses
+    // claims, the response exposes the Java-contract userId/userRoles, and the
+    // session store holds the paired access / refresh entries. Each group uses
     // its own IP: the login rate limiter is global per IP (5 failures/min/IP,
-    // Redis-backed with an in-process fallback) and shared with the policy
-    // assertions above.
+    // in-process) and shared with the policy assertions above.
     let ip_issue = "203.0.113.11:5678".parse::<std::net::SocketAddr>().unwrap();
     let uid_issue = seed_user(db, "oauth_issue", vec![], None, now)
         .await
@@ -1567,9 +1455,8 @@ async fn area_and_item_doc_business_assertions() {
         "response userRoles carries the role code"
     );
     assert_eq!(
-        issue.expires_in,
-        15_i64 * 24 * 3600,
-        "expires_in is the 15-day TTL in seconds"
+        issue.expires_in, 1800,
+        "expires_in is the 30-minute TTL in seconds (Java JwtAccessToken cadence)"
     );
     assert_ne!(issue.jti, uuid::Uuid::nil(), "jti is issued");
     // Java 契约：env / message 必为字符串（测试进程未设 APP_ENV → 默认 dev），
@@ -1631,36 +1518,25 @@ async fn area_and_item_doc_business_assertions() {
         .expect("access token parses to a user VO");
     assert_eq!(issue_vo.id, uid_issue);
 
-    // Redis session keys. Under GCS_TEST_REDIS the shared connection helper
-    // panics when Redis is unreachable, so this branch is exercised in CI's DB
-    // integration job; the else branch only runs in an ungated local run.
-    if let Some(mut r) = oauth_redis_conn().await {
-        let access_key = format!("jwt:access:{}:{}", uid_issue, issue.jti);
-        let refresh_key = format!("jwt:refresh:{}:{}", uid_issue, issue_refresh_claims.jti);
-        let access_val: Option<String> = r.get(&access_key).await.expect("redis get access key");
-        let vo_val: SysUserVO = serde_json::from_str(
-            access_val
-                .as_deref()
-                .expect("access key stores the user VO JSON"),
-        )
-        .expect("stored VO json parses");
-        assert_eq!(vo_val.id, uid_issue, "cached VO is the seeded user");
-        let refresh_val: Option<String> = r.get(&refresh_key).await.expect("redis get refresh key");
-        assert_eq!(
-            refresh_val.as_deref(),
-            Some(issue.jti.to_string().as_str()),
-            "refresh key stores the paired access jti"
-        );
-        let ttl: i64 = r.ttl(&access_key).await.expect("redis ttl");
-        assert!(
-            ttl > 0 && ttl <= 15_i64 * 24 * 3600,
-            "session key TTL within the 15-day window"
-        );
-        let _: i64 = r.del(&access_key).await.expect("cleanup access key");
-        let _: i64 = r.del(&refresh_key).await.expect("cleanup refresh key");
-    } else {
-        eprintln!("skipping Redis session-key assertions (no reachable Redis)");
-    }
+    // Session store: the paired access / refresh entries exist for this jti
+    // pair (the port is backend-agnostic; CI runs it on PostgreSQL).
+    let store = map.token_store.clone();
+    let access_payload = store
+        .get_access(uid_issue, issue.jti)
+        .await
+        .expect("read access session");
+    let vo_val: SysUserVO =
+        serde_json::from_value(access_payload.expect("access session stores the user VO JSON"))
+            .expect("stored VO json parses");
+    assert_eq!(vo_val.id, uid_issue, "cached VO is the seeded user");
+    assert!(
+        store
+            .claim_refresh(uid_issue, issue_refresh_claims.jti)
+            .await
+            .expect("claim refresh session")
+            == Some(issue.jti),
+        "refresh session stores the paired access jti (claimed here, consumed)"
+    );
 
     // ── Assertion 11: refresh rotation (GETDEL atomic consume) ───────────────
     let ip_refresh = "203.0.113.21:5678".parse::<std::net::SocketAddr>().unwrap();
@@ -1681,7 +1557,7 @@ async fn area_and_item_doc_business_assertions() {
         .expect("verify initial refresh token");
 
     // An access token must never be accepted for refresh (S2) — this check
-    // runs before any Redis logic, so it holds in both environments.
+    // runs before any session-store logic, so it holds for every backend.
     let err = oauth_fns::oauth_refresh(
         map,
         r1.access_token.clone(),
@@ -1726,79 +1602,52 @@ async fn area_and_item_doc_business_assertions() {
         .expect("rotated access token parses");
     assert_eq!(vo2.id, uid_refresh);
 
-    if let Some(mut r) = oauth_redis_conn().await {
-        // Replay of the consumed refresh token is rejected (GETDEL atomicity).
-        let err = oauth_fns::oauth_refresh(
-            map,
-            r1.refresh_token.clone(),
-            ip_refresh,
-            "oauth-refresh/1.0".into(),
-        )
+    // Replay of the consumed refresh token is rejected (atomic single-use claim).
+    let err = oauth_fns::oauth_refresh(
+        map,
+        r1.refresh_token.clone(),
+        ip_refresh,
+        "oauth-refresh/1.0".into(),
+    )
+    .await
+    .expect_err("replayed refresh token must be rejected");
+    assert!(
+        err.to_string()
+            .contains("Refresh token not found or already used"),
+        "got: {err}"
+    );
+    // The old access token was revoked by the rotation.
+    let err = oauth_fns::oauth_parse_token(map, r1.access_token.clone())
         .await
-        .expect_err("replayed refresh token must be rejected");
-        assert!(
-            err.to_string()
-                .contains("Refresh token not found or already used"),
-            "got: {err}"
-        );
-        // The old access token was revoked by the rotation.
-        let err = oauth_fns::oauth_parse_token(map, r1.access_token.clone())
-            .await
-            .expect_err("old access token revoked by rotation");
-        assert!(err.to_string().contains("Token revoked"), "got: {err}");
+        .expect_err("old access token revoked by rotation");
+    assert!(err.to_string().contains("Token revoked"), "got: {err}");
 
-        // Redis state: old refresh key consumed, new pair stored.
-        let old_refresh_key: Option<String> = r
-            .get(format!(
-                "jwt:refresh:{}:{}",
-                uid_refresh, r1_refresh_claims.jti
-            ))
+    // Store state: old refresh consumed, new pair stored.
+    let store = map.token_store.clone();
+    assert_eq!(
+        store
+            .claim_refresh(uid_refresh, r1_refresh_claims.jti)
             .await
-            .expect("redis get old refresh key");
-        assert!(old_refresh_key.is_none(), "old refresh key consumed");
-        let new_access_val: Option<String> = r
-            .get(format!("jwt:access:{}:{}", uid_refresh, r2.jti))
+            .expect("claim old refresh"),
+        None,
+        "old refresh session consumed"
+    );
+    assert!(
+        store
+            .get_access(uid_refresh, r2.jti)
             .await
-            .expect("redis get new access key");
-        assert!(new_access_val.is_some(), "new access key stored");
-        let new_refresh_val: Option<String> = r
-            .get(format!(
-                "jwt:refresh:{}:{}",
-                uid_refresh, r2_refresh_claims.jti
-            ))
+            .expect("read new access session")
+            .is_some(),
+        "new access session stored"
+    );
+    assert!(
+        store
+            .claim_refresh(uid_refresh, r2_refresh_claims.jti)
             .await
-            .expect("redis get new refresh key");
-        assert!(new_refresh_val.is_some(), "new refresh key stored");
-        let _: i64 = r
-            .del(format!("jwt:access:{}:{}", uid_refresh, r2.jti))
-            .await
-            .expect("cleanup new access key");
-        let _: i64 = r
-            .del(format!(
-                "jwt:refresh:{}:{}",
-                uid_refresh, r2_refresh_claims.jti
-            ))
-            .await
-            .expect("cleanup new refresh key");
-    } else {
-        // Degraded branch (no Redis): refresh falls back to issue_token — no
-        // rotation happens, so the old refresh token stays valid (documented
-        // degradation in oauth.rs oauth_refresh). Signature/token_type and
-        // the response contract are still verified above.
-        let r3 = oauth_fns::oauth_refresh(
-            map,
-            r1.refresh_token.clone(),
-            ip_refresh,
-            "oauth-refresh/1.0".into(),
-        )
-        .await
-        .expect("degraded refresh re-issues without rotation");
-        assert!(!r3.access_token.is_empty());
-        assert_eq!(r3.user_id, uid_refresh);
-        eprintln!(
-            "skipping rotation/replay assertions (no reachable Redis): degraded refresh does not rotate"
-        );
-    }
+            .expect("claim new refresh")
+            == Some(r2.jti),
+        "new refresh session stored (claimed here, consumed)"
+    );
 
     // ── Assertion 12: anonymous client-credentials chain ─────────────────────
     let anon_ip = "127.0.0.1:55556".parse::<std::net::SocketAddr>().unwrap();
@@ -1833,23 +1682,16 @@ async fn area_and_item_doc_business_assertions() {
         "write operations reject anonymous tokens"
     );
 
-    if let Some(mut r) = oauth_redis_conn().await {
-        let anon_val: Option<String> = r
-            .get(format!("jwt:access:0:{}", anon.jti))
-            .await
-            .expect("redis get anon key");
-        assert_eq!(
-            anon_val.as_deref(),
-            Some(r#"{"anon":true}"#),
-            "anon access key stores the marker payload"
-        );
-        let _: i64 = r
-            .del(format!("jwt:access:0:{}", anon.jti))
-            .await
-            .expect("cleanup anon key");
-    } else {
-        eprintln!("skipping anonymous Redis-key assertion (no reachable Redis)");
-    }
+    let anon_payload = map
+        .token_store
+        .get_access(0, anon.jti)
+        .await
+        .expect("read anon session");
+    assert_eq!(
+        anon_payload,
+        Some(serde_json::json!({"anon": true})),
+        "anon access session stores the marker payload"
+    );
 
     // ── Assertion 13: revocation (do_kick_out → revoke_user_sessions) ────────
     let ip_kick_a = "203.0.113.31:5678".parse::<std::net::SocketAddr>().unwrap();
@@ -1876,81 +1718,81 @@ async fn area_and_item_doc_business_assertions() {
         .await
         .expect("kick out revokes the user's sessions");
 
-    if let Some(mut r) = oauth_redis_conn().await {
-        // All session keys for the user are gone (SCAN + pipeline delete).
-        let left: Vec<String> = redis::cmd("KEYS")
-            .arg(format!("jwt:*:{uid_kick}:*"))
-            .query_async(&mut r)
+    let store = map.token_store.clone();
+    // The kicked access token is rejected with the explicit revocation
+    // error (not a DB-fallback pass-through), and its session row is gone.
+    assert_eq!(
+        store
+            .get_access(uid_kick, k1.jti)
             .await
-            .expect("redis keys after kick");
-        assert!(left.is_empty(), "no jwt:* keys left after kick: {left:?}");
+            .expect("read kicked session"),
+        None,
+        "no access session left after kick"
+    );
+    let err = oauth_fns::oauth_parse_token(map, k1.access_token.clone())
+        .await
+        .expect_err("kicked access token rejected");
+    assert!(err.to_string().contains("Token revoked"), "got: {err}");
+    let err = oauth_fns::oauth_refresh(
+        map,
+        k1.refresh_token.clone(),
+        ip_kick_a,
+        "oauth-kick/1.0".into(),
+    )
+    .await
+    .expect_err("kicked refresh token rejected");
+    assert!(
+        err.to_string()
+            .contains("Refresh token not found or already used"),
+        "got: {err}"
+    );
 
-        // The kicked access token is rejected with the explicit revocation
-        // error (not a DB-fallback pass-through).
-        let err = oauth_fns::oauth_parse_token(map, k1.access_token.clone())
-            .await
-            .expect_err("kicked access token rejected");
-        assert!(err.to_string().contains("Token revoked"), "got: {err}");
-        let err = oauth_fns::oauth_refresh(
+    // Multi-session batch: 3 logins -> 3 access sessions -> one kick -> all gone.
+    let sessions = [
+        ("oauth-kick/2.0", ip_kick_b),
+        ("oauth-kick/3.0", ip_kick_c),
+        ("oauth-kick/4.0", ip_kick_d),
+    ];
+    let mut batch_jtis = Vec::new();
+    for (ua, ip) in sessions {
+        let login = oauth_fns::oauth_password_login(
             map,
-            k1.refresh_token.clone(),
-            ip_kick_a,
-            "oauth-kick/1.0".into(),
+            "oauth_kick".into(),
+            "pw123".into(),
+            ip,
+            ua.into(),
         )
         .await
-        .expect_err("kicked refresh token rejected");
-        assert!(
-            err.to_string()
-                .contains("Refresh token not found or already used"),
-            "got: {err}"
-        );
-
-        // Multi-session batch: 3 logins → 6 keys → one kick → all gone.
-        let sessions = [
-            ("oauth-kick/2.0", ip_kick_b),
-            ("oauth-kick/3.0", ip_kick_c),
-            ("oauth-kick/4.0", ip_kick_d),
-        ];
-        for (ua, ip) in sessions {
-            oauth_fns::oauth_password_login(
-                map,
-                "oauth_kick".into(),
-                "pw123".into(),
-                ip,
-                ua.into(),
-            )
-            .await
-            .expect("repeated login");
-        }
-        let all: Vec<String> = redis::cmd("KEYS")
-            .arg(format!("jwt:*:{uid_kick}:*"))
-            .query_async(&mut r)
-            .await
-            .expect("redis keys before batch kick");
-        assert_eq!(all.len(), 6, "three logins leave six session keys");
-        user_fns::do_kick_out(map, stub_auth(), uid_kick.to_string())
-            .await
-            .expect("batch kick");
-        let left: Vec<String> = redis::cmd("KEYS")
-            .arg(format!("jwt:*:{uid_kick}:*"))
-            .query_async(&mut r)
-            .await
-            .expect("redis keys after batch kick");
-        assert!(left.is_empty(), "batch kick clears all six keys: {left:?}");
-        let err = oauth_fns::oauth_parse_token(map, k1.access_token.clone())
-            .await
-            .expect_err("first-session token also rejected after batch kick");
-        assert!(err.to_string().contains("Token revoked"), "got: {err}");
-    } else {
-        // Degraded branch (no Redis): revoke is a documented no-op and the
-        // token survives via the DB-fallback parse path (design, user.rs
-        // revoke_user_sessions).
-        let (vo, _) = oauth_fns::oauth_parse_token(map, k1.access_token.clone())
-            .await
-            .expect("no-Redis revoke is a no-op; token still parses via DB");
-        assert_eq!(vo.id, uid_kick);
-        eprintln!("skipping revocation assertions (no reachable Redis): kick is a no-op");
+        .expect("repeated login");
+        batch_jtis.push(login.jti);
     }
+    for jti in &batch_jtis {
+        assert!(
+            store
+                .get_access(uid_kick, *jti)
+                .await
+                .expect("read batch session")
+                .is_some(),
+            "each login leaves an access session"
+        );
+    }
+    user_fns::do_kick_out(map, stub_auth(), uid_kick.to_string())
+        .await
+        .expect("batch kick");
+    for jti in &batch_jtis {
+        assert_eq!(
+            store
+                .get_access(uid_kick, *jti)
+                .await
+                .expect("read batch session"),
+            None,
+            "batch kick clears every access session"
+        );
+    }
+    let err = oauth_fns::oauth_parse_token(map, k1.access_token.clone())
+        .await
+        .expect_err("first-session token also rejected after batch kick");
+    assert!(err.to_string().contains("Token revoked"), "got: {err}");
 
     // ── Assertion 14: refresh evaluates access_policy like Java — a violation
     //    from a different IP only warns, the refresh still succeeds and the
@@ -1984,7 +1826,7 @@ async fn area_and_item_doc_business_assertions() {
     .await
     .expect("policy violation on refresh warns through (Java-compatible)");
     // The rotated pair keeps working: a follow-up refresh from the bound IP
-    // succeeds (in both Redis rotation and degraded no-rotation modes).
+    // succeeds (rotation happens on every refresh).
     oauth_fns::oauth_refresh(
         map,
         pr2.refresh_token.clone(),
@@ -2023,33 +1865,21 @@ async fn area_and_item_doc_business_assertions() {
         .await
         .expect("block the device");
 
-    if let Some(mut r) = oauth_redis_conn().await {
-        let left: Vec<String> = redis::cmd("KEYS")
-            .arg(format!("jwt:*:{uid_bk}:*"))
-            .query_async(&mut r)
+    assert_eq!(
+        map.token_store
+            .get_access(uid_bk, bk.jti)
             .await
-            .expect("redis keys after device block");
-        assert!(
-            left.is_empty(),
-            "device block revokes all sessions for the user: {left:?}"
-        );
-        let err = oauth_fns::oauth_parse_token(map, bk.access_token.clone())
-            .await
-            .expect_err("blocked user's access token rejected");
-        assert!(err.to_string().contains("Token revoked"), "got: {err}");
-    } else {
-        // Degraded branch (no Redis): revoke is a documented no-op; the token
-        // survives via the DB-fallback parse path (same as do_kick_out).
-        let (vo, _) = oauth_fns::oauth_parse_token(map, bk.access_token.clone())
-            .await
-            .expect("no-Redis device-block revoke is a no-op; token still parses");
-        assert_eq!(vo.id, uid_bk);
-        eprintln!("skipping device-block revocation assertions (no reachable Redis)");
-    }
+            .expect("read blocked user's session"),
+        None,
+        "device block revokes the user's access session"
+    );
+    let err = oauth_fns::oauth_parse_token(map, bk.access_token.clone())
+        .await
+        .expect_err("blocked user's access token rejected");
+    assert!(err.to_string().contains("Token revoked"), "got: {err}");
 
-    // ── Assertion 16: login rate limit — Redis-backed when reachable, with
-    //    the in-process HashMap fallback otherwise. 5 failed attempts from a
-    //    fresh IP within the 60s window block the 6th. ─────────────────────
+    // ── Assertion 16: login rate limit — in-process fixed window. 5 failed
+    //    attempts from a fresh IP within the 60s window block the 6th. ─────
     let ip_lim = "203.0.113.71:5678".parse::<std::net::SocketAddr>().unwrap();
     for _ in 0..5 {
         let err = oauth_fns::oauth_password_login(
@@ -2079,15 +1909,7 @@ async fn area_and_item_doc_business_assertions() {
         err.to_string().contains("Too many failed login attempts"),
         "got: {err}"
     );
-    // Cleanup the Redis counter so a re-run within the 60s window is not
-    // blocked (in-process fallback dies with the process anyway).
-    if let Some(mut r) = oauth_redis_conn().await {
-        let _: i64 = r
-            .del(format!("login_fail:{}", ip_lim.ip()))
-            .await
-            .ok()
-            .unwrap_or(0);
-    }
+    // （限流计数在进程内，随进程结束；各断言组使用独立 IP 互不影响。）
 
     // ── marker_doc::list_diff_snapshot：高频差异快照端点 ─────────────────────
     //
@@ -2895,7 +2717,7 @@ async fn seed_snapshot_mil(
 /// 一次 `invalidate_doc_cache` 都没调，其它副本只能在 TTL（3600s）到期后
 /// 才看到新分组。
 ///
-/// 失效的跨副本可见副作用是 Redis 的 `binmd5:epoch` 自增，这里就断言它。
+/// 失效的可见副作用是进程内缓存纪元（`binary_doc::cache_epoch`）推进，这里就断言它。
 ///
 /// 隔离：本测试**自建连接映射**，指向一个专用 schema，并把 area / item /
 /// marker 等表就地建好。它不读写共享的 `map()`，因此既不依赖另一个测试的
@@ -2903,16 +2725,13 @@ async fn seed_snapshot_mil(
 /// 断言对地区集合敏感）。
 #[tokio::test]
 async fn area_writes_invalidate_binary_doc_cache() {
-    // 本测试不碰共享 `MAP`：PG 与 Redis 均自持连接（见 `standalone_redis_conn`
-    // 的注释——共享池绑定在首个使用者的 tokio runtime 上，跨 runtime 复用
-    // 在并行调度下会撞「Tokio context is being shutdown」）。
+    // 本测试不碰共享 `MAP`：PG 自持连接（共享池绑定在首个使用者的 tokio
+    // runtime 上，跨 runtime 复用在并行调度下会撞「Tokio context is being
+    // shutdown」）。
     if std::env::var("GCS_TEST_DB").is_err() {
         eprintln!("skipped: set GCS_TEST_DB=1 with a reachable Postgres to run");
         return;
     }
-    let Some((redis_client, mut redis)) = standalone_redis_conn().await else {
-        return;
-    };
 
     // 专用 schema：与共享 schema 完全隔离。
     let schema = "gcs_invalidate_probe";
@@ -2937,12 +2756,10 @@ async fn area_writes_invalidate_binary_doc_cache() {
         db.execute_unprepared(&format!(r#"CREATE SCHEMA IF NOT EXISTS "{schema}""#))
             .await
             .expect("create isolated schema");
-        // 同一 Redis（同 host/port/db1，epoch 是跨副本的必须与生产同一份），
-        // 但用本测试自己的 client —— 不借用共享 MAP 里绑在别的 runtime 上的池。
         _database::DatabaseConnectionMap {
             pg_conn: db,
-            redis_conn: Some(_database::RedisPool::Client(redis_client.clone())),
             minio_conn: None,
+            token_store: _database::unconfigured_token_store(),
         }
     };
 
@@ -2963,11 +2780,7 @@ async fn area_writes_invalidate_binary_doc_cache() {
     }
 
     let auth = stub_auth_with_role(SystemUserRole::MapManager);
-    let epoch_before: Option<i64> = redis::cmd("GET")
-        .arg("binmd5:epoch")
-        .query_async(&mut redis)
-        .await
-        .expect("read epoch before area write");
+    let epoch_before = binary_doc::cache_epoch();
 
     area_fns::do_add(
         &map,
@@ -2992,14 +2805,10 @@ async fn area_writes_invalidate_binary_doc_cache() {
     .data
     .expect("area add payload");
 
-    let epoch_after: Option<i64> = redis::cmd("GET")
-        .arg("binmd5:epoch")
-        .query_async(&mut redis)
-        .await
-        .expect("read epoch after area write");
+    let epoch_after = binary_doc::cache_epoch();
     assert!(
-        epoch_after.unwrap_or(0) > epoch_before.unwrap_or(0),
-        "area do_add must bump binmd5:epoch ({epoch_before:?} -> {epoch_after:?});          without it every replica keeps serving stale item_doc/marker_doc groups"
+        epoch_after > epoch_before,
+        "area do_add must bump the binary-doc cache epoch ({epoch_before} -> {epoch_after}); without it every cached item_doc/marker_doc group keeps serving stale data"
     );
 
     // 收尾：删掉专用 schema（本测试只碰它）。

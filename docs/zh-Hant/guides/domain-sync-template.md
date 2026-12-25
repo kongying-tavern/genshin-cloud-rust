@@ -67,9 +67,8 @@ pub async fn list(ExtractAuthInfo(auth): ExtractAuthInfo,
 斷言（校驗表名與 `hidden_flag` / `version` 欄位），無需資料庫連線。需要真實
 資料庫的整合測試位於 `tests/rust/tests/*_db_test.rs` 與
 `write_validation_test.rs`：未設定 `GCS_TEST_DB` 時跳過，**設定後連不上
-Postgres 直接失敗（fail-closed）**；依賴 Redis 的測試（`redis_cache_db` 及
-`api_db` 的 OAuth 工作階段斷言）在設定 `GCS_TEST_REDIS` 時同樣 fail-closed
-（未設定時降級並列印提示）；`res_db` 在 `GCS_TEST_DB` 開啓時需要 MinIO，由
+Postgres 直接失敗（fail-closed）**；後端與測試都不需要 Redis（令牌工作階段在
+PostgreSQL，`SESSION_STORE=pg`）；`res_db` 在 `GCS_TEST_DB` 開啓時需要 MinIO，由
 本地 `tests/docker/docker-compose.e2e.yml` 全棧執行，CI 的 `DB integration`
 job 不執行它。
 

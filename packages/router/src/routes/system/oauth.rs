@@ -536,9 +536,8 @@ async fn token_endpoint(
     // 给攻击者一条零成本打满他人额度的路径（廉价自伤）。
     let attempts_client_auth =
         param("client_id").is_some() || matches!(credentials, Credentials::Basic(_));
-    let (_, client_auth_source) = if attempts_client_auth {
-        let (attempts, source) =
-            _functions::functions::system::oauth::reserve_client_auth_attempt(db, ip).await;
+    if attempts_client_auth {
+        let attempts = _functions::functions::system::oauth::reserve_client_auth_attempt(ip);
         if attempts > _functions::functions::system::oauth::CLIENT_AUTH_FAIL_LIMIT_PER_MINUTE {
             if param("client_id").is_some() {
                 return Err(param_channel_rejected(
@@ -548,10 +547,7 @@ async fn token_endpoint(
             }
             return Ok(login_redirect(host.as_ref()));
         }
-        (Some(attempts), Some(source))
-    } else {
-        (None, None)
-    };
+    }
 
     // ③ 客户端鉴权。请求参数带 `client_id` → 参数通道（优先于 Basic 头，Java 先跑
     // `ClientCredentialsTokenEndpointFilter`；参数鉴权一旦失败即 401，不会回退到
@@ -581,8 +577,8 @@ async fn token_endpoint(
     };
 
     // 客户端鉴权成功：退还 ②′ 的占位（仅失败消耗配额）。
-    if let Some(source) = client_auth_source {
-        _functions::functions::system::oauth::refund_client_auth_attempt(db, ip, source).await;
+    if attempts_client_auth {
+        _functions::functions::system::oauth::refund_client_auth_attempt(ip);
     }
 
     // ④ 方法校验：Java 先在过滤器层完成客户端鉴权，再在 `TokenEndpoint` 拒绝
@@ -637,7 +633,7 @@ async fn token_endpoint(
             // 映射「账号或密码错误」）。Java 上「用户不存在」是上面那条 401；本仓库
             // 刻意并入 Bad credentials——不区分用户名是否存在，避免用户名枚举。
             let password = param("password").unwrap_or_default();
-            let token = oauth_password_login(db, username, password, ip, user_agent)
+            let token = oauth_password_login(db, username, password, ip, user_agent.clone())
                 .await
                 .map_err(|err| {
                     let business =
@@ -665,7 +661,19 @@ async fn token_endpoint(
                         },
                     }
                 })?;
-            Ok(token_response(Json(token).into_response()))
+            // DSP 凭证随登录成功一并下发（Java DspTokenCookieFilter）；客户端模式
+            // 没有用户，下方分支不挂钩。先把签发要用的字段取出来，再移进响应体。
+            let (token_user_id, token_user_roles) = (token.user_id, token.user_roles.clone());
+            let response = token_response(Json(token).into_response());
+            Ok(crate::routes::dsp::attach_issue_cookies(
+                db,
+                ip,
+                &user_agent,
+                token_user_id,
+                &token_user_roles,
+                response,
+            )
+            .await)
         },
         "client_credentials" => {
             // scope 缺省取客户端登记的默认 scope（Java 实测：不带 scope 也签发）。
@@ -706,7 +714,7 @@ async fn token_endpoint(
                     "Cannot convert access token to JSON",
                 ));
             };
-            let token = oauth_refresh(db, refresh_token, ip, user_agent)
+            let token = oauth_refresh(db, refresh_token, ip, user_agent.clone())
                 .await
                 .map_err(|err| {
                     tracing::warn!("refresh grant failed: {err}");
@@ -716,7 +724,18 @@ async fn token_endpoint(
                         "Cannot convert access token to JSON",
                     )
                 })?;
-            Ok(token_response(Json(token).into_response()))
+            // 刷新 token 同样下发 DSP 凭证（Java：刷新响应带 userRoles，过滤器同一条判断）。
+            let (token_user_id, token_user_roles) = (token.user_id, token.user_roles.clone());
+            let response = token_response(Json(token).into_response());
+            Ok(crate::routes::dsp::attach_issue_cookies(
+                db,
+                ip,
+                &user_agent,
+                token_user_id,
+                &token_user_roles,
+                response,
+            )
+            .await)
         },
         // 已在上方按 `SUPPORTED_GRANTS` 拦截；此处只为穷尽匹配。
         _ => Err(oauth_error(

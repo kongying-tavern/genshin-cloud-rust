@@ -144,7 +144,7 @@ ws-frontend-contract 的 2026-11-29 节）。
 
 差异在当时的 master 上已不存在。重新部署后再重跑对齐套件，以新结果为准；
 
-本仓库**有意偏离 Java** 的行为（access token 15 天有效期、refresh 轮换吊销旧
+本仓库**有意偏离 Java** 的行为（refresh 轮换吊销旧
 
 token、WS 握手鉴权、JWKS 端点、不提供 route / punctuate 三域与
 

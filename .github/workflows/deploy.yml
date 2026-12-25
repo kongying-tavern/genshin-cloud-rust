@@ -1,0 +1,123 @@
+name: Deploy
+
+# 镜像发布后的部署触发器。目标机器只做 docker pull + compose up，不编译：
+# 镜像由 docker.yml 推到 GHCR，本工作流经 SSH 调用部署仓库
+# （kongying-tavern/genshin-cloud-env）的 tools/deploy-rust/deploy-rust.sh。
+#
+# 触发方式：
+#   workflow_call        docker.yml 在镜像推送后串联（仓库变量 DEPLOY_AUTO=true 时）
+#   workflow_dispatch    手动部署 / 回滚任意已发布 tag
+#   repository_dispatch  外部系统按 image-published 事件触发
+#
+# 所需 secrets（放在 GitHub Environment）：见 deploy/README.md「自动化部署触发」。
+# 只在官方仓库执行：fork 既没有部署机凭据，也没有组织镜像的写权限。
+
+on:
+  workflow_call:
+    inputs:
+      image_tag:
+        type: string
+        required: true
+        description: 要部署的镜像 tag（sha-xxxxx / X.Y.Z / latest）
+      environment:
+        type: string
+        default: production
+        description: GitHub Environment 名
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        type: string
+        required: true
+        default: latest
+        description: 要部署的镜像 tag（sha-xxxxx / X.Y.Z / latest）
+      environment:
+        type: string
+        default: production
+        description: GitHub Environment 名
+  repository_dispatch:
+    types: [image-published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ inputs.environment || github.event.client_payload.environment || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.image_tag || github.event.client_payload.image_tag || 'latest' }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || github.event.client_payload.environment || 'production' }}
+    if: >-
+      github.repository == 'kongying-tavern/genshin-cloud-rust'
+      || vars.DEPLOY_ALLOW_FORK == 'true'
+    steps:
+      - name: Resolve image tag
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.image_tag }}
+          DISPATCH_TAG: ${{ github.event.client_payload.image_tag }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-${DISPATCH_TAG:-latest}}"
+          if [[ ! "$tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::invalid image tag: $tag"
+            exit 1
+          fi
+          echo "image_tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check deployment secrets
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_ENV_DIR: ${{ secrets.DEPLOY_ENV_DIR }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "$DEPLOY_HOST" ]] || missing+=(DEPLOY_HOST)
+          [[ -n "$DEPLOY_USER" ]] || missing+=(DEPLOY_USER)
+          [[ -n "$DEPLOY_SSH_KEY" ]] || missing+=(DEPLOY_SSH_KEY)
+          [[ -n "$DEPLOY_ENV_DIR" ]] || missing+=(DEPLOY_ENV_DIR)
+          if (( ${#missing[@]} )); then
+            echo "::error::missing environment secrets: ${missing[*]} — see deploy/README.md"
+            exit 1
+          fi
+
+      - name: Set up SSH key
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [[ -n "$KNOWN_HOSTS" ]]; then
+            printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            # 首次连接信任主机密钥（TOFU）；正式环境请配置 DEPLOY_SSH_KNOWN_HOSTS
+            printf 'Host *\n  StrictHostKeyChecking accept-new\n' > ~/.ssh/config
+          fi
+
+      - name: Deploy over SSH
+        env:
+          IMAGE_TAG: ${{ steps.resolve.outputs.image_tag }}
+          SSH_HOST: ${{ secrets.DEPLOY_HOST }}
+          SSH_USER: ${{ secrets.DEPLOY_USER }}
+          SSH_PORT: ${{ secrets.DEPLOY_PORT }}
+          ENV_DIR: ${{ secrets.DEPLOY_ENV_DIR }}
+        run: |
+          set -euo pipefail
+          port="${SSH_PORT:-22}"
+          # tag 已按 ^[A-Za-z0-9._-]+$ 校验，可安全嵌入远端命令。
+          ssh -o BatchMode=yes -o ConnectTimeout=20 -i ~/.ssh/deploy_key -p "$port" \
+            "$SSH_USER@$SSH_HOST" \
+            "IMAGE_TAG='$IMAGE_TAG' ENV_DIR='$ENV_DIR' bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd "$ENV_DIR"
+          git pull --ff-only
+          # 脚本自己 cd 到仓库根；子命令 deploy [tag]，缺省读 .env 的 RUST_IMAGE_TAG。
+          tools/deploy-rust/deploy-rust.sh deploy "$IMAGE_TAG"
+          REMOTE

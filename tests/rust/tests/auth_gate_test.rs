@@ -95,8 +95,8 @@ fn global_auth_db() -> _router::routes::SharedDb {
         sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).append_query_results(queue);
     Arc::new(_database::DatabaseConnectionMap {
         pg_conn: database.into_connection(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     })
 }
 
@@ -105,8 +105,8 @@ fn global_auth_db() -> _router::routes::SharedDb {
 fn handler_db() -> _router::routes::SharedDb {
     Arc::new(_database::DatabaseConnectionMap {
         pg_conn: sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).into_connection(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     })
 }
 
@@ -117,8 +117,8 @@ fn handler_db_with_mapuser() -> _router::routes::SharedDb {
         .append_query_results([vec![user_row(4, Role::MapUser)]]);
     Arc::new(_database::DatabaseConnectionMap {
         pg_conn: database.into_connection(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     })
 }
 

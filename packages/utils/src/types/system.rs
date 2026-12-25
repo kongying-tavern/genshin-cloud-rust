@@ -159,6 +159,32 @@ impl<'de> Deserialize<'de> for SystemUserRole {
 }
 
 impl SystemUserRole {
+    /// Java `RoleEnum` 的 code（前端 `RoleTypeEnum` 契约）——登录 / 刷新响应的
+    /// `userRoles`、DSP 的 `DSP_ISSUE_ALLOWED_ROLES` 都按这组 code 比对。
+    ///
+    /// 必须与 Java `RoleEnum` 逐字一致：前端按 code 查权限掩码
+    /// （`ROLE_MASK_MAP[role.code]`），对不上的 code 得到 `undefined` 掩码。
+    /// `MAP_NEIGUI` 是测试打点员的历史名——Java 与前端（`RoleTypeEnum.MAP_BETA`，
+    /// 2026-04 起）都已改用 `MAP_BETA`，这里不再签发。
+    pub fn code(self) -> &'static str {
+        match self {
+            SystemUserRole::Admin => "ADMIN",
+            SystemUserRole::MapManager => "MAP_MANAGER",
+            SystemUserRole::MapBeta => "MAP_BETA",
+            SystemUserRole::MapPunctuate => "MAP_PUNCTUATE",
+            SystemUserRole::MapUser => "MAP_USER",
+            SystemUserRole::Visitor => "VISITOR",
+        }
+    }
+
+    /// [`code`](Self::code) 的反查（Java `RoleEnum.getRoleFromCode`，但返回
+    /// `Option` 而不是抛异常）：code 精确匹配（大小写敏感），未知 code 为 `None`。
+    pub fn from_code(code: &str) -> Option<Self> {
+        use strum::IntoEnumIterator as _;
+
+        Self::iter().find(|role| role.code() == code)
+    }
+
     /// Check whether this role may access content tagged with `flag`.
     /// Kept for the role-gated query layer (RBAC); not yet wired into every route.
     #[allow(dead_code)]
@@ -176,5 +202,33 @@ impl SystemUserRole {
             },
             SystemUserRole::MapUser | SystemUserRole::Visitor => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod role_code_tests {
+    use super::SystemUserRole;
+    use strum::IntoEnumIterator as _;
+
+    /// `code` 与 Java `RoleEnum` 逐一对应，`from_code` 是它的精确反查
+    /// （大小写敏感、历史名 `MAP_NEIGUI` 不再被接受）。
+    #[test]
+    fn role_codes_round_trip_and_match_java_role_enum() {
+        let cases = [
+            (SystemUserRole::Admin, "ADMIN"),
+            (SystemUserRole::MapManager, "MAP_MANAGER"),
+            (SystemUserRole::MapBeta, "MAP_BETA"),
+            (SystemUserRole::MapPunctuate, "MAP_PUNCTUATE"),
+            (SystemUserRole::MapUser, "MAP_USER"),
+            (SystemUserRole::Visitor, "VISITOR"),
+        ];
+        assert_eq!(cases.len(), SystemUserRole::iter().count());
+        for (role, code) in cases {
+            assert_eq!(role.code(), code);
+            assert_eq!(SystemUserRole::from_code(code), Some(role), "{code}");
+        }
+        assert_eq!(SystemUserRole::from_code("MAP_NEIGUI"), None);
+        assert_eq!(SystemUserRole::from_code("admin"), None);
+        assert_eq!(SystemUserRole::from_code(""), None);
     }
 }

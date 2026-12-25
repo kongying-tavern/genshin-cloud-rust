@@ -72,7 +72,7 @@ Java 侧控制器的 Rust 移植：路径、请求/响应结构与 Java 参考�
 
 | 端点 | 说明 |
 | --- | --- |
-| `GET /health` | 存活/就绪探测：以 `SELECT 1` 探测 Postgres，配置 Redis 时以 `PING` 探测。DB 不可达 → 503 `{"status":"unavailable","db":false,...}`；Redis 不可达 → 200 `{"status":"degraded",...}`（`REDIS_REQUIRED=true` 时改为 503 `{"status":"unavailable",...}`）；未配置 Redis 视为不参与（`"redis":null`）。 |
+| `GET /health` | 存活/就绪探测：以 `SELECT 1` 探测 Postgres，探测会话存储（`SESSION_STORE`，回 `"sessionStore":{"kind":...,"ok":...}`）。DB 不可达 → 503 `{"status":"unavailable","db":false,...}`；会话存储为 `required`（`pg` 恒是）且不可达 → 503 `{"status":"unavailable",...}`；非 required 的存储不可达 → 200 `{"status":"degraded",...}`。没有 Redis。 |
 | `GET /metrics` | Prometheus 文本（`text/plain; version=0.0.4`）：HTTP 请求计数 `http_requests_total{method,status}` 与延迟直方图 `http_request_duration_seconds{method}`。**仅接受部署网络来源**（回环 / RFC 1918 私网 / 100.64/10 / 链路本地，以及 IPv6 的回环 / fc00::/7 / fe80::/10）；公网来源一律裸 404，与 nginx 拦掉该路径不可区分。 |
 
 HTTP 访问日志在 info 级输出 method、path、status 与耗时（target `genshin_cloud::access`）。
@@ -456,7 +456,31 @@ Java（`ItemMapper.selectPageItem` / `IconMapper.selectPageIcon`）：
 
 公开端点（对齐 Java 网关 `pass-filter`）：`/oauth/token`、`/.well-known/jwks.json`、
 `/system/invitation/info`、`/system/invitation/consume`、`/system/user/register/qq`、
-`/health`、`/metrics`。
+`/health`、`/metrics`，以及 DSP 启用时的 `/dsp/verify`（见下节）。
+
+### DSP（数据防护）
+
+DSP 把「直接爬 CDN 资源」变成「先取得一份有时效的凭证」，移植自 Java
+`site.yuanshen.genshin.core.dsp`，协议逐字节一致，可与 Java 校验段 / 同一个边缘
+并存。`DSP_SIGNING_SECRET_KEY` 非空即启用，全部 `DSP_*` 在启动期校验，任一不合法
+直接拒绝启动；留空即关闭（不下发、`/dsp/verify` 回 404）。
+
+- **签发**：`POST /oauth/token` 成功（password 登录 / refresh 刷新）且响应的
+  `userRoles` 命中 `DSP_ISSUE_ALLOWED_ROLES` 时，追加两条独立的 `Set-Cookie`：
+  `<prefix>Payload=uid=<uid>&exp=<exp>` 与 `<prefix>Sign=<hex>`，其中
+  `Sign = HMAC-SHA256(DSP_SIGNING_SECRET_KEY, <Payload 原文>)` 的小写 hex；
+  `Max-Age` 与凭证寿命（`DSP_SIGNING_EXPIRY_SECONDS`）同值。签发失败只记 warn，
+  登录照常成功；签发成功写一条 `DSP_ISSUE` 操作日志（extraData：`sign` / `exp` /
+  `traceTag`）。
+- **校验**：`POST /dsp/verify`，免鉴权（安全边界是第二段 HMAC）。请求体
+  `{"payload":"uid=1&exp=…","timestamp":"1760000100","signature":"<64 位小写 hex>","kid":0}`，
+  待签串为 `payload + "\n" + timestamp 原文`，密钥为 `kid mod 槽位数` 对应的
+  `DSP_EDGE_TOKENS` 条目。判定顺序：字段齐全 → `kid ∈ [0, 2^53-1]` → 时间窗
+  （`DSP_EDGE_CALLBACK_WINDOW_SECONDS`）→ 签名形态 → 第二段签名（常量时间比较）→
+  载荷结构（`uid ≤ 2^53-1`、`exp < 10^11`）→ 过期容差
+  （`DSP_EDGE_TICKET_TOLERANCE_SECONDS`）→ 业务判定。200 空体放行；任一不通过
+  403 + `{"message":"<拒因>"}`；两者都带 `Cache-Control: no-store`。Content-Type
+  不是 `application/json`、请求体不是合法 JSON 同样 403。
 
 ### 受保护端点的拒绝口径（对齐 Java 网关）
 

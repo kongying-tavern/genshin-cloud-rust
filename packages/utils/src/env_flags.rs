@@ -3,7 +3,7 @@
 //! Every boolean switch in the workspace goes through the same two truth
 //! tables, so `=TRUE`, `=1` or `= yes` never silently means the opposite of
 //! what the operator intended. Two switches used to compare the value with the
-//! exact string `"true"` (`REDIS_REQUIRED`, `SKIP_ACCESS_POLICY`): `TRUE` or
+//! exact string `"true"` (`SKIP_ACCESS_POLICY`, formerly `REDIS_REQUIRED`): `TRUE` or
 //! `1` fell back to the lenient behaviour without a word, the same class of
 //! trap as a `TRUST_PROXY_HEADERS` that was trusted merely for existing.
 
@@ -23,8 +23,8 @@ pub fn is_falsy(value: &str) -> bool {
     )
 }
 
-/// A switch that is OFF unless explicitly turned on (`REDIS_REQUIRED`,
-/// `SKIP_ACCESS_POLICY`, `JWT_ACCEPT_HS256`, `TRUST_PROXY_HEADERS`): unset,
+/// A switch that is OFF unless explicitly turned on (`SKIP_ACCESS_POLICY`,
+/// `JWT_ACCEPT_HS256`, `TRUST_PROXY_HEADERS`): unset,
 /// empty, malformed and non-UTF-8 values keep it off.
 pub fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|value| is_truthy(&value))

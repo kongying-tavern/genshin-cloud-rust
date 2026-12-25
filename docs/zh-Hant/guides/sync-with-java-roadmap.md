@@ -207,9 +207,12 @@ chars 按 `markerTitle`/content 的 Levenshtein 距離）、首尾比對條目�
 復核後，以下差異是**有意保留**的 Rust 行為，不是待修缺陷；前端側需按 PLAN.md
 的口徑登記豁免：
 
-- **access token 有效期 15 天**（`EXPIRED_APPEND_DURATION`）：Java
-  `JwtAccessToken` 固定 30 分鐘（`expires_in: 1800`）。`expires_in` 與 JWT `exp`
-  因此與 Java 不同；前端不得依賴 30 分鐘這一具體數值。
+- **access token 有效期 30 分鐘**（`EXPIRED_APPEND_DURATION`），自 2026-12-24
+  起與 Java `JwtAccessToken`（`expires_in: 1800`）同節律。此前的 15 天放寬按
+  維護者結論撤回：DSP 票據壽命必須 ≥ access token 有效期，而設計意圖是票據
+  隨令牌刷新而刷新，所以 token 必須保持 30 分鐘節律（15 天的 token 要麼讓
+  用戶卡在邊緣 403 而前端收不到 401 不會刷新，要麼把票據壽命放大到 15 天）。
+  前端沿用 Java 時代的 30 分鐘刷新邏輯，無需改動。
 - **refresh 輪換吊銷舊 access token**：Redis 可達時刷新以 `GETDEL` 原子輪換，
   舊 refresh 立即作廢、配對的舊 access 同時吊銷。Java 刷新後舊 access 仍有效
   （對齊場景 `auth.protected.valid-token` 上 Java 200 / Rust 401）。前端必須在
@@ -897,9 +900,10 @@ Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` �
 - **`ICON_PROXY_BASE` 圖片位址改寫**（Rust 獨有，Java 無對應物；上文 2026-10
   第二波的說明自本波起以這裏為準）：
   - 未設定 / 空白 / 僅斜線 = 關閉。輸出形態
-    `{ICON_PROXY_BASE}/cdn/img-proxy?u=<來源 URL>`。觸發條件是位址含開發期
-    MinIO 圖床的 host（無 CORS 標頭，瀏覽器端 fetch 會被攔截）；改寫結果的 host
-    必須在 `/cdn/img-proxy` 的白名單內（router 單測釘住）。
+    `{ICON_PROXY_BASE}/cdn/img-proxy?u=<來源 URL>`。觸發條件是位址含 `ICON_PROXY_HOSTS`
+    （逗號分隔；預設為開發期 MinIO 圖床——無 CORS 標頭，瀏覽器端 fetch 會被攔截；
+    設定後替換預設列表，遷移到 RustFS 等新物件儲存時把新舊 host 一併列出）中的
+    任一 host；觸發 host 同時都在 `/cdn/img-proxy` 的白名單內（router 單測釘住）。
   - **冪等**：已是代理形態的位址先解回來源再按目前 base 重新包裹，不會二次包裹。
     管理端把上傳返回的 `fileUrl` 原樣當圖標位址提交後，讀回的仍是恰好一層；
     歷史上被包裹多層的位址在讀取時自癒（至多 4 層收斂為一層，更深的病態嵌套原樣
@@ -923,6 +927,13 @@ Java 側沒有這兩個域；以下是把它們拉到與 `icon` / `icon_type` �
   「未設定 MinIO」的狀態執行，所有上傳一直報「服务器参数错误，无法上传图片」
   直到重啟。現在建桶失敗後會複查一次，桶已存在即視為就緒（隨後的匿名讀策略
   是冪等的 PUT）。
+
+- **已存在桶的匿名讀策略**：此前策略只在 `create_bucket` 之後掛，首次啟動前就已
+  存在的桶（如遷移到其他 S3 相容儲存時用 `mc mirror` 還原的桶）永遠掛不上，圖片
+  直鏈一律 403。現在每次啟動都讀取已存在桶的策略：完全沒有策略才掛匿名讀；
+  已有策略——無論是已授予全桶匿名 `s3:GetObject`，還是運維的 IP 白名單 / CDN
+  專用規則——一律**原樣保留**，不授予匿名讀時只告警。已存在桶的策略失敗不會
+  停用 MinIO（上傳照常），只有新建桶仍 fail-closed。
 
 ### 分頁與列表過濾
 

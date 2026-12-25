@@ -6,7 +6,7 @@
 
 This is the English documentation section. The backend is organized as a
 four-package Cargo workspace (`utils → database → functions → router`) built on
-`axum`, `sea-orm` (PostgreSQL via `sqlx`), `redis`, and `minio`, with
+`axum`, `sea-orm` (PostgreSQL via `sqlx`), `kirino` (token sessions in Postgres), and `minio`, with
 `jsonwebtoken` + `bcrypt` for authentication and `tokio` + `tracing` for the
 runtime and observability stack.
 
@@ -28,7 +28,7 @@ guides when you start contributing.
 | --- | --- |
 | [Detailed README](./guides/README.md) | Project overview, tech stack, quick start. |
 | [Glossary](./guides/glossary.md) | Chinese-English domain terminology. |
-| [Architecture](./guides/architecture.md) | The four-package layering, request flow from axum to PostgreSQL, the `SafeEntityTrait` pattern, and Redis/MinIO integration points. |
+| [Architecture](./guides/architecture.md) | The four-package layering, request flow from axum to PostgreSQL, the `SafeEntityTrait` pattern, and the session-store/MinIO integration points. |
 | [Building](./guides/building.md) | Prerequisites, `just init` / `just build` / `just dev`, the `.env` file, the local docker-compose stack, and the CI workflows. |
 | [API Reference](./guides/api-reference.md) | The API domains the router exposes (area, icon, item, marker, notice, score, system, ...), grouped by purpose. |
 | [Commit Convention](./guides/commit-message-convention.md) | The `celestia-devtools` gitmoji convention enforced by the commit-msg hook, with the common gitmoji cheatsheet and skip overrides. |

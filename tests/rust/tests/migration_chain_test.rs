@@ -112,9 +112,11 @@ async fn run_chain(db: &DatabaseConnection, schema: &str) -> Result<()> {
         bail!("after up: {applied} migrations recorded, expected {chain_len}");
     }
     let tables = table_count(db, schema).await?;
-    // 24 张实体表 + seaql_migrations + Java 建的 oauth_client_details。
-    if tables != 26 {
-        bail!("after up: {tables} tables in {schema}, expected 26");
+    // 24 张实体表 + seaql_migrations + Java 建的 oauth_client_details + 会话
+    // 存储三张表（m20261224：rbac_sessions / kirino_subject_versions /
+    // oauth_refresh_tokens）。
+    if tables != 29 {
+        bail!("after up: {tables} tables in {schema}, expected 29");
     }
     // 与 `init_db --check` 同口径的漂移判定（`DB_SCHEMA` 已由外层指向临时 schema）。
     let checked = _router::bin_init_db::check(db, schema).await;

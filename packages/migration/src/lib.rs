@@ -38,10 +38,16 @@ mod m20261215_000001_align_constraints;
 mod m20261215_000002_schema_parity;
 mod m20261216_000001_widen_audit_ip;
 mod m20261216_000002_business_key_uniques;
+mod m20261224_000001_session_store_tables;
 
 pub use m20261215_000001_align_constraints::{DEFERRED_UNIQUE_INDEXES, EXPECTED_UNIQUE_INDEXES};
 pub use m20261215_000002_schema_parity::{
     EXPECTED_COLUMN_DEFAULTS, EXPECTED_SCHEMA_INDEXES, EXPECTED_VARCHAR_LENGTHS,
+};
+/// 会话存储三张表的 DDL（`SESSION_STORE=pg`）：集成测试用同一份文本建表，
+/// 避免测试里再抄一份而与迁移漂移。
+pub use m20261224_000001_session_store_tables::{
+    TABLES_DDL as SESSION_STORE_TABLES_DDL, ddl_for as session_store_tables_ddl,
 };
 
 /// 全部 24 个实体的唯一清单，顺序即外键依赖顺序（被引用表在前：sys_user
@@ -115,6 +121,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261215_000002_schema_parity::Migration),
             Box::new(m20261216_000001_widen_audit_ip::Migration),
             Box::new(m20261216_000002_business_key_uniques::Migration),
+            Box::new(m20261224_000001_session_store_tables::Migration),
         ]
     }
 }

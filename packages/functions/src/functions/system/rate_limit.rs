@@ -3,15 +3,17 @@
 //! 防止未认证接口被批量滥用——尤其每次请求都触发重 CPU 操作的端点
 //!（如 `/system/user/register/qq` 的查重 + bcrypt cost-12 ≈ 250ms CPU）。
 
-use std::{collections::HashMap, net::SocketAddr};
+//! 计数只在进程内（单实例语义）：多副本部署时每个实例各有一份额度。此前的
+//! Redis 共享计数层已随后端去掉 Redis 一并移除（会话状态在 PostgreSQL）。
+
+use std::collections::HashMap;
 
 use anyhow::Result;
 use once_cell::sync::Lazy;
 
-use _database::DatabaseConnectionMap;
 use _utils::errors::DomainError;
 
-/// Redis 不可用/命令失败时的进程内兜底计数表（单实例语义）。
+/// 进程内计数表。
 /// key `rl:{bucket}:{ip}` → (计数, 窗口截止时刻)；截止时刻 = 首次计数时刻
 /// 加上窗口长度，即「锚定首次计数」的固定窗口（自首次计数起经过
 /// `window_secs` 秒后重置）。
@@ -50,45 +52,7 @@ pub(crate) fn bounded_entry<'a>(
     map.entry(key.to_string()).or_insert(fresh)
 }
 
-/// Redis 计数路径：首击 `SET NX EX` 原子建键（并发首击不会重复建键），
-/// 已有键 INCR 累加。返回 `None` 表示 Redis 不可用/命令失败，由调用方
-/// 降级到进程内兜底。
-async fn count_redis(db: &DatabaseConnectionMap, key: &str, window_secs: u64) -> Option<u32> {
-    let mut conn = db.redis_conn.as_ref()?.connection().await?;
-    let created: bool = redis::cmd("SET")
-        .arg(key)
-        .arg(1)
-        .arg("NX")
-        .arg("EX")
-        .arg(window_secs)
-        .query_async(&mut conn)
-        .await
-        .ok()?;
-    let count: u32 = if created {
-        1
-    } else {
-        let n: i64 = redis::cmd("INCR")
-            .arg(key)
-            .query_async(&mut conn)
-            .await
-            .ok()?;
-        // 仅当 INCR 返回 1（键在 SET 与 INCR 之间恰好过期、被 INCR 重建为无
-        // TTL 的键）时补一次 EXPIRE，防止计数键永不过期；其余情况不碰 TTL
-        // ——无条件续期会把固定窗口劣化为随每次请求滑动的滚动窗口。
-        if n == 1 {
-            let _: i64 = redis::cmd("EXPIRE")
-                .arg(key)
-                .arg(window_secs)
-                .query_async(&mut conn)
-                .await
-                .ok()?;
-        }
-        n.max(0) as u32
-    };
-    Some(count)
-}
-
-/// 进程内兜底计数（Redis 不可用时的降级路径）：计数 +1 并返回计数值。
+/// 进程内计数：计数 +1 并返回计数值。
 fn count_local(key: &str, window_secs: u64) -> u32 {
     let now = chrono::Utc::now().timestamp();
     let mut map = LOCAL_BUCKETS.lock().unwrap();
@@ -111,24 +75,20 @@ fn count_local(key: &str, window_secs: u64) -> u32 {
 /// 最多 limit 次请求」，计数值超过 limit 时拒绝。放在业务逻辑最前面，
 /// 让滥用请求在触碰任何 DB / bcrypt 工作前就被挡掉。
 ///
-/// 计数优先走 Redis（key `rl:{bucket}:{ip}`）：多实例部署共享同一计数，
-/// 攻击者无法靠打 N 个副本把额度放大 N 倍。Redis 不可用/命令失败时降级
-/// 为进程内 HashMap（保留单实例行为，避免 Redis 抖动导致全站拒绝服务）。
+/// 通用 IP 限流入口：`bucket` 区分端点，语义为「每 window_secs 秒每 IP
+/// 最多 limit 次请求」，计数值超过 limit 时拒绝。放在业务逻辑最前面，
+/// 让滥用请求在触碰任何 DB / bcrypt 工作前就被挡掉。`async` 只为与调用方的
+/// `.await` 调用形态保持兼容，计数本身不等待任何 I/O。
 pub async fn enforce_ip_rate_limit(
-    db: &DatabaseConnectionMap,
     bucket: &str,
-    ip: SocketAddr,
+    ip: std::net::IpAddr,
     limit: u32,
     window_secs: u64,
 ) -> Result<()> {
     // key 只取 IP（不含端口）：同一客户端的临时端口随连接变化，按完整
     // SocketAddr 分桶等于不限流。
-    let key = format!("rl:{}:{}", bucket, ip.ip());
-    let count = match count_redis(db, &key, window_secs).await {
-        Some(count) => count,
-        None => count_local(&key, window_secs),
-    };
-    if count > limit {
+    let key = format!("rl:{}:{}", bucket, ip);
+    if count_local(&key, window_secs) > limit {
         return Err(
             DomainError::Business("Too many requests; please try again later".into()).into(),
         );
@@ -136,11 +96,8 @@ pub async fn enforce_ip_rate_limit(
     Ok(())
 }
 
-/// 只走进程内计数的限流入口（round-8 P2-05 余项）：给**热路径**用——档案类
-/// 端点的读限流若也走 Redis，每次命中缓存的请求都要多一次 Redis 往返，把
-/// 「热命中零 DB 零 Redis」的设计抵消掉。语义与 [`enforce_ip_rate_limit`] 相同
-///（每 window_secs 秒每 IP 最多 limit 次），只是单实例：多实例部署时每个
-/// 实例各有一份额度。
+/// 同步形态（热路径直接调用，不用 `.await`）：语义与 [`enforce_ip_rate_limit`]
+/// 完全相同。
 pub fn enforce_local_ip_rate_limit(
     bucket: &str,
     ip: std::net::IpAddr,

@@ -36,15 +36,33 @@ fn url_host(url: &str) -> Option<String> {
     Some(host)
 }
 
-/// `u=` 图片代理的 host 白名单（小写、无端口）。functions 层图片地址改写的
-/// 触发 host（`IMAGE_PROXY_TRIGGER_HOST`）必须在其中——改写结果只经由
-/// 本代理取图，见文件末尾的单测。
-const IMG_PROXY_ALLOWED_HOSTS: [&str; 4] = [
-    "ddns.minemc.top",
+/// `u=` 图片代理白名单里固定放行的资源站（小写、无端口）。
+const IMG_PROXY_FIXED_HOSTS: [&str; 3] = [
     "assets.yuanshen.site",
     "tiles.yuanshen.site",
     "v3.yuanshen.site",
 ];
+
+/// `u=` 图片代理的 host 白名单（小写、无端口）= 图片地址改写的触发 host
+/// （`ICON_PROXY_HOSTS`，functions 层读同一变量；默认含开发期 MinIO 图床）
+/// ∪ 固定资源站 ∪ `CDN_UPSTREAM` 的 host。改写结果只经由本代理取图，两处
+/// 读同一变量保证 host 集合不漂移（见文件末尾的单测）。
+fn img_proxy_allowed_hosts() -> Vec<String> {
+    img_proxy_allowed_hosts_for(
+        &_functions::functions::api::image_proxy_trigger_hosts(),
+        &cdn_upstream(),
+    )
+}
+
+/// [`img_proxy_allowed_hosts`] 的纯函数形式：排序去重，便于断言。
+fn img_proxy_allowed_hosts_for(trigger_hosts: &[String], upstream: &str) -> Vec<String> {
+    let mut hosts: Vec<String> = trigger_hosts.to_vec();
+    hosts.extend(IMG_PROXY_FIXED_HOSTS.iter().map(|h| (*h).to_string()));
+    hosts.extend(url_host(upstream));
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
 
 /// 本地 dadian 配置文件路径（`CDN_DADIAN_CONFIG`，可选）。
 /// 指向一个预生成的 bz2 压缩配置；未设置时 `/cdn/dadian-preview.json.bz2`
@@ -84,11 +102,10 @@ pub(super) fn cdn_proxy() -> axum::Router {
     // hop is re-validated against the whitelist (a whitelisted site's 30x must
     // not lead the proxy into an internal address); the generic CDN client
     // above follows no redirect at all.
+    // 白名单只算一次：重定向策略与 handler 共用同一份。
+    let allowed: std::sync::Arc<[String]> = img_proxy_allowed_hosts().into();
     let img_client = {
-        let allowed: std::sync::Arc<[String]> =
-            std::sync::Arc::new(IMG_PROXY_ALLOWED_HOSTS.map(String::from));
-        let upstream = cdn_upstream();
-        let upstream_host = url_host(&upstream);
+        let allowed = allowed.clone();
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
@@ -98,7 +115,7 @@ pub(super) fn cdn_proxy() -> axum::Router {
                     return attempt.error("too many redirects");
                 }
                 let host = attempt.url().host_str().unwrap_or_default();
-                if allowed.iter().any(|a| a == host) || upstream_host.as_deref() == Some(host) {
+                if allowed.iter().any(|a| a == host) {
                     attempt.follow()
                 } else {
                     attempt.stop()
@@ -117,7 +134,7 @@ pub(super) fn cdn_proxy() -> axum::Router {
                   req: Request<axum::body::Body>| {
                 let client = client.clone();
                 let img_client = img_client.clone();
-                let upstream = upstream.clone();
+                let allowed = allowed.clone();
                 let upstream_url = upstream_url.clone();
                 let dadian_override = dadian_override.clone();
                 async move {
@@ -159,22 +176,20 @@ pub(super) fn cdn_proxy() -> axum::Router {
                             .into_response();
                     }
 
-                    // Image proxy: forward to the icon host with wildcard CORS
-                    // (the dev MinIO on ddns.minemc.top sends no CORS headers,
-                    // which breaks the frontend sprite renderer).
-                    // SSRF 防护：`u` 只能是白名单内的上游 host（图标/资源站 +
-                    // CDN_UPSTREAM 配置的 host），其余一律 403，防止抓取内网
-                    // 地址（169.254.169.254 等）或任意外部站点。
+                    // Image proxy: forward to the image host with wildcard CORS
+                    // (the image store may send no CORS headers, which breaks
+                    // the frontend sprite renderer).
+                    // SSRF 防护：`u` 只能是白名单内的上游 host（`ICON_PROXY_HOSTS`
+                    // 图床 + 固定资源站 + CDN_UPSTREAM 配置的 host），其余一律
+                    // 403，防止抓取内网地址（169.254.169.254 等）或任意外部站点。
                     if let Some(query) = req.uri().query()
                         && let Some(u) = query.split('&').find_map(|kv| kv.strip_prefix("u="))
                     {
                         let decoded = urlencoding::decode(u).unwrap_or_default().into_owned();
                         let host = url_host(&decoded);
-                        let upstream_host = url_host(&upstream);
-                        let allowed: [&str; 4] = IMG_PROXY_ALLOWED_HOSTS;
-                        let host_allowed = host.as_deref().is_some_and(|h| {
-                            allowed.contains(&h) || upstream_host.as_deref() == Some(h)
-                        });
+                        let host_allowed = host
+                            .as_deref()
+                            .is_some_and(|h| allowed.iter().any(|a| a == h));
                         if !host_allowed {
                             return Response::builder()
                                 .status(403)
@@ -365,7 +380,10 @@ fn bz2_bump(data: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IMG_PROXY_ALLOWED_HOSTS, UpstreamUrl, is_passthrough_response_header, url_host};
+    use super::{
+        IMG_PROXY_FIXED_HOSTS, UpstreamUrl, img_proxy_allowed_hosts_for,
+        is_passthrough_response_header, url_host,
+    };
 
     /// 白名单 host 解析必须与 reqwest 的 WHATWG 解析一致：反斜杠 userinfo
     /// 绕过（`http://127.0.0.1\@allowed`）必须解析成内网 Host 而不是 allowed。
@@ -398,18 +416,63 @@ mod tests {
         }
         // 解析结果再由 whitelist 过滤：127.0.0.1 不在白名单里。
         let parsed = url_host("http://127.0.0.1:80\\@v3.yuanshen.site/").unwrap();
-        assert!(!IMG_PROXY_ALLOWED_HOSTS.contains(&parsed.as_str()));
+        assert!(
+            !img_proxy_allowed_hosts_for(&[], "https://cdn.example.com").contains(&parsed),
+            "loopback must never be whitelisted"
+        );
     }
 
     /// 图片地址改写的触发 host 必须在 img-proxy 白名单内：functions 层把含
-    /// 该 host 的地址改写为 `/cdn/img-proxy?u=`，这里不放行的话改写结果
-    /// 一律 403。两处各自修改时由本用例报出漂移。
+    /// 触发 host 的地址改写为 `/cdn/img-proxy?u=`，这里不放行的话改写结果
+    /// 一律 403。白名单由同一份 `ICON_PROXY_HOSTS` 拼出，本用例钉住这个
+    /// 契约：默认 host、任意配置的 host、固定资源站与 CDN_UPSTREAM host 都
+    /// 在名单内，且排序去重后不含空串 / 重复项。
     #[test]
-    fn image_proxy_trigger_host_is_whitelisted() {
-        assert!(
-            IMG_PROXY_ALLOWED_HOSTS.contains(&_functions::functions::api::IMAGE_PROXY_TRIGGER_HOST),
-            "the rewrite trigger host must be reachable through the image proxy"
+    fn image_proxy_trigger_hosts_are_whitelisted() {
+        // 当前环境（测试里不设 ICON_PROXY_HOSTS）的触发 host 全部放行。
+        let trigger = _functions::functions::api::image_proxy_trigger_hosts();
+        let allowed = img_proxy_allowed_hosts_for(&trigger, "https://cdn.example.com");
+        for host in &trigger {
+            assert!(
+                allowed.contains(host),
+                "trigger host {host} must be whitelisted"
+            );
+        }
+
+        // 显式配置：新图床 + 旧图床并列（迁移形态），加上固定站与上游 host。
+        let allowed = img_proxy_allowed_hosts_for(
+            &["img.example.com".into(), "ddns.minemc.top".into()],
+            "https://cdn.example.com/base",
         );
+        for host in [
+            "img.example.com",
+            "ddns.minemc.top",
+            "assets.yuanshen.site",
+            "tiles.yuanshen.site",
+            "v3.yuanshen.site",
+            "cdn.example.com",
+        ] {
+            assert!(
+                allowed.contains(&host.to_string()),
+                "{host} must be whitelisted"
+            );
+        }
+        // 排序去重：固定站与上游 host 若重复只保留一项，无空串。
+        let deduped =
+            img_proxy_allowed_hosts_for(&["v3.yuanshen.site".into()], "https://v3.yuanshen.site");
+        assert_eq!(
+            deduped,
+            vec![
+                "assets.yuanshen.site".to_string(),
+                "tiles.yuanshen.site".to_string(),
+                "v3.yuanshen.site".to_string(),
+            ]
+        );
+        assert_eq!(deduped.len(), IMG_PROXY_FIXED_HOSTS.len());
+        assert!(deduped.iter().all(|h| !h.is_empty()));
+        // CDN_UPSTREAM 不可解析时没有上游 host，名单仍可用。
+        let no_upstream = img_proxy_allowed_hosts_for(&[], "not a url");
+        assert_eq!(no_upstream.len(), IMG_PROXY_FIXED_HOSTS.len());
     }
 
     /// 回归：`nest_service` 已剥前缀，内层路径里的 `@` 不得改写 host。

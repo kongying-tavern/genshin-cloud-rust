@@ -9,7 +9,7 @@
 `rustfmt`、`clippy` 組件。首次進入倉庫時 `rustup` 會自動安裝。
 
 - **[`just`](https://github.com/casey/just)**：所有構建/測試/鉤子命令的統一入口。
-- **Docker**（僅本地調試需要）：用於一鍵拉起 Postgres、Redis、MinIO。
+- **Docker**（僅本地調試需要）：用於一鍵拉起 Postgres、MinIO。
 - **`celestia-devtools`**：提交規範與快取守護工具，來自
   [celestia-island/celestia-devtools](https://github.com/celestia-island/celestia-devtools)，
   安裝：`pip install git+https://github.com/celestia-island/celestia-devtools.git`
@@ -56,12 +56,6 @@ DB_USERNAME=genshin_map
 DB_PASSWORD=genshin_map
 DB_DATABASE=genshin_map
 
-# Redis
-REDIS_HOST=127.0.0.1
-REDIS_PORT=6379
-# REDIS_USERNAME=          # 可選
-# REDIS_PASSWORD=          # 可選
-
 # MinIO（S3 相容）
 MINIO_BASE_URL=http://localhost:9000
 MINIO_ACCESS_KEY=genshin_cloud
@@ -72,8 +66,8 @@ MINIO_SECRET_KEY=genshin_cloud
 JWT_SECRET=<openssl rand -base64 48>
 ```
 
-> `JWT_SECRET` 為必填項（行程啓動時校驗，缺失即拒絕啓動）。`DB_HOST` 與
-> `REDIS_HOST` 預設回落為 `127.0.0.1` 而非 `localhost`：Windows 上 `localhost`
+> `JWT_SECRET` 為必填項（行程啓動時校驗，缺失即拒絕啓動）。`DB_HOST` 預設
+> 回落為 `127.0.0.1` 而非 `localhost`：Windows 上 `localhost`
 > 先解析為 `::1`，Docker Desktop 僅監聽 IPv4 的埠會使連線一直掛起到逾時而
 > 不回退。MinIO 存取密鑰在使用物件儲存路徑時必填。完整變數清單與預設值見根
 > `README.md` 的「環境變數」章節與 `.env.example`。
@@ -107,12 +101,12 @@ OAUTH_CLIENT_ID=<fake-client-id> OAUTH_CLIENT_SECRET=<fake-client-secret> \
 
 ## 本地依賴（docker-compose）
 
-倉庫根目錄的 `dev.compose.yml`（**僅用於本地，非生產**）一鍵啓動三個服務：
+倉庫根目錄的 `dev.compose.yml`（**僅用於本地，非生產**）一鍵啓動兩個服務（令牌工作階段
+存 PostgreSQL schema，`SESSION_STORE=pg`；不需要 Redis）：
 
 | 服務 | 端口 | 憑據 |
 | --- | --- | --- |
 | Postgres | 5432 | 用戶/密碼/庫名均爲 `genshin_map` |
-| Redis | 6379 | 無密碼 |
 | MinIO | 9000（S3）/ 9001（控制檯） | `genshin_cloud` / `genshin_cloud` |
 
 啓動：`docker compose -f dev.compose.yml up -d`。
@@ -120,14 +114,11 @@ OAUTH_CLIENT_ID=<fake-client-id> OAUTH_CLIENT_SECRET=<fake-client-secret> \
 ## 真庫整合測試
 
 `tests/rust/` 下的真庫測試在未設定 `GCS_TEST_DB` 時跳過，**設定後連不上
-Postgres 直接失敗（fail-closed）**。依賴 Redis 的測試（`redis_cache_db` 與
-`api_db` 的 OAuth 工作階段斷言）在設定 `GCS_TEST_REDIS` 時同樣 fail-closed，
-未設定時降級並列印提示。`res_db` 在 `GCS_TEST_DB` 開啓時需要 MinIO（本地用
-`tests/docker/docker-compose.e2e.yml` 全棧執行，CI 不執行）。本地並行跑多個
-工作區時，每個 runner 必須使用**獨佔的 `DB_SCHEMA`**（測試會刪並重建所設定
-schema 裏的表）**和獨佔的 Redis 實例**（BinaryMD5 結果快取在硬編碼的 Redis
-1 號庫，見 `packages/database/src/lib.rs`，鍵形如 `binmd5:result:{epoch}:…`）。
-Windows 上請保持 `DB_HOST` / `REDIS_HOST` 為 `127.0.0.1` 而非 `localhost`。
+Postgres 直接失敗（fail-closed）**。後端與測試都不需要 Redis（令牌工作階段在
+PostgreSQL，檔案快取爲進程內實現）。`res_db` 在 `GCS_TEST_DB` 開啓時需要 MinIO
+（本地用 `tests/docker/docker-compose.e2e.yml` 全棧執行，CI 不執行）。本地並行跑
+多個工作區時，每個 runner 必須使用**獨佔的 `DB_SCHEMA`**（測試會刪並重建所設定
+schema 裏的表）。Windows 上請保持 `DB_HOST` 爲 `127.0.0.1` 而非 `localhost`。
 
 **測試庫門禁**：設定 `GCS_TEST_DB` 後，`DB_SCHEMA` 必須以 `gcs_test` 或
 `migchain` 開頭（測試會刪並重建所設定 schema 裏的表，缺省會回退 `genshin_map`
@@ -137,13 +128,12 @@ Windows 上請保持 `DB_HOST` / `REDIS_HOST` 為 `127.0.0.1` 而非 `localhost`
 CI 的 `DB integration` job 在同一個庫裏（`DB_SCHEMA=gcs_test_ci`）按字母序一次
 呼叫執行十二個真庫二進位目標（`api_db`、`login_policy_db`、
 `marker_create_validation`、`migration_chain_test`、`oauth_client_db`、
-`redis_cache_db`、`score_parity_test`、`system_contract_db`、`tag_domain`、
+`score_parity_test`、`session_store_db`、`system_contract_db`、`tag_domain`、
 `user_db`、`write_integrity_db`、`write_validation`）。在這個順序下要守住兩條規則：用自增
 id 播種、且前序套件用過顯式 id 時，自己把序列對齊到 `max(id) + 1`（`write_validation`
 與 `marker_create_validation` 對 `sys_user` / `marker` 這樣做——`api_db` 用顯式
-id 播種這兩張表且不推進序列）；不要依賴別的二進位目標恰好建好的表（`redis_cache_db`
-用的是 `api_db` 建的 `area` 表），自己建。在同一個 schema 裏重複執行前先重建
-schema 並清空 Redis——套件會留下行、序列狀態和帶 epoch 的結果快取。
+id 播種這兩張表且不推進序列）；不要依賴別的二進位目標恰好建好的表，自己建。在同一個
+schema 裏重複執行前先重建 schema——套件會留下行與序列狀態。
 
 ## CI（GitHub Actions）
 
@@ -154,12 +144,11 @@ schema 並清空 Redis——套件會留下行、序列狀態和帶 epoch 的結
   外加按根 `Cargo.toml` 聲明的 `rust-version = "1.94"` 做 `MSRV check`
   （下限來自 sqlx 0.9）。
 - **`test.yml`**：`Test (ubuntu-latest)` 與 `Test (windows-latest)`（執行
-  `--lib` / `--bins` / `--tests`）、`DB integration`（Postgres + Redis，
-  `GCS_TEST_DB=1 GCS_TEST_REDIS=1`、顯式 `DB_HOST` / `REDIS_HOST = 127.0.0.1`，
-  執行 `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
+  `--lib` / `--bins` / `--tests`）、`DB integration`（Postgres，`GCS_TEST_DB=1`、
+  顯式 `DB_HOST = 127.0.0.1`，執行 `user_db`、`api_db`、`write_integrity_db`、
   `write_validation`、`oauth_client_db`、`system_contract_db`、`tag_domain`、
   `score_parity_test`、`marker_create_validation`、`login_policy_db`、
-  `migration_chain_test` 十二個二進位目標，
+  `migration_chain_test`、`session_store_db` 十二個二進位目標，
   不含 `res_db`）、  `Python e2e` 回歸與 `Secrets Scan`（`trufflehog`）。
 - **`commit-msg-lint.yml`**：自 2026-11-06 觸發策略起僅手動
   `workflow_dispatch` 執行，按 PR 號以 `celestia-devtools` 校驗提交主題。

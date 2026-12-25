@@ -373,21 +373,29 @@ pub struct Claims {
     #[serde(with = "jwt_numeric_date")]
     pub exp: DateTime<Utc>,
     /// 令牌用途：`access` | `refresh`。旧版本签发的令牌无此声明
-    /// （`None`），按原有 Redis key 校验路径兼容处理。
+    /// （`None`），按原有会话校验路径兼容处理。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_type: Option<String>,
 }
 
-/// Access token 有效期：15 天。
-/// Java `JwtAccessToken` 为 1800 秒（30 分钟），本工作线在 JWT 加固迭代中
-/// 有意放宽为 15 天（各签发点 `generate_token(..., days(15))` 同值）。
-/// 该常量同时用作 Redis `jwt:access:` 会话键 TTL 与响应 `expires_in` ——
-/// 三处必须同源，否则 Redis 键会先于 JWT 过期，令牌被误判为已吊销。
-pub static EXPIRED_APPEND_DURATION: chrono::Duration = chrono::Duration::days(15);
+/// Access token 有效期：30 分钟，与 Java `JwtAccessToken`（`expires_in: 1800`）
+/// 同节律（2026-12-24 维护者结论：此前的 15 天放宽撤回）。
+///
+/// 为什么必须是短寿命：DSP 数据防护的票据寿命必须 ≥ access token 有效期，
+/// 而设计意图是「DSP 票据随令牌刷新而刷新」——token 30 分钟一刷，票据就
+/// 30 分钟一换，被盗 Cookie 的可用窗口不会超过这个节律；若 token 活 15 天，
+/// 票据要么活不过 token（边缘 403 时前端收不到 401、不会刷新），要么被
+/// 迫放大到 15 天。前端沿用 Java 时代的 30 分钟刷新逻辑即可，无需改动。
+///
+/// 该常量同时用作会话存储里 access 会话的 TTL 与响应 `expires_in` ——
+/// 三处（JWT `exp`、会话 TTL、`expires_in`）必须同源，否则会话行会先于
+/// JWT 过期，令牌被误判为已吊销。
+pub static EXPIRED_APPEND_DURATION: chrono::Duration = chrono::Duration::minutes(30);
 
-/// Refresh token 有效期：与 refresh JWT exp（30 天）保持一致。
-/// Redis `jwt:refresh:` 键的 TTL 必须使用本常量，避免键先于 JWT 过期
-/// 导致「JWT 仍有效但刷新失败」（行为随 Redis 可用性漂移）。
+/// Refresh token 有效期：30 天（与 refresh JWT exp 保持一致；Java 侧由
+/// `oauth_client_details.refresh_token_validity` 配置，Rust 固定为此值）。
+/// refresh 会话的 TTL 必须使用本常量，避免会话先于 JWT 过期导致
+/// 「JWT 仍有效但刷新失败」。
 pub static REFRESH_APPEND_DURATION: chrono::Duration = chrono::Duration::days(30);
 
 pub async fn generate_token(

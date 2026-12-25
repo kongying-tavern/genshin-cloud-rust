@@ -245,9 +245,12 @@ chars 按 `markerTitle`/content 的 Levenshtein 距离）、首尾比对条目�
 复核后，以下差异是**有意保留**的 Rust 行为，不是待修缺陷；前端侧需按 PLAN.md
 的口径登记豁免：
 
-- **access token 有效期 15 天**（`EXPIRED_APPEND_DURATION`）：Java
-  `JwtAccessToken` 固定 30 分钟（`expires_in: 1800`）。`expires_in` 与 JWT `exp`
-  因此与 Java 不同；前端不得依赖 30 分钟这一具体数值。
+- **access token 有效期 30 分钟**（`EXPIRED_APPEND_DURATION`），自 2026-12-24
+  起与 Java `JwtAccessToken`（`expires_in: 1800`）同节律。此前的 15 天放宽按
+  维护者结论撤回：DSP 票据寿命必须 ≥ access token 有效期，而设计意图是票据
+  随令牌刷新而刷新，所以 token 必须保持 30 分钟节律（15 天的 token 要么让
+  用户卡在边缘 403 而前端收不到 401 不会刷新，要么把票据寿命放大到 15 天）。
+  前端沿用 Java 时代的 30 分钟刷新逻辑，无需改动。
 - **refresh 轮换吊销旧 access token**：Redis 可达时刷新以 `GETDEL` 原子轮换，
   旧 refresh 立即作废、配对的旧 access 同时吊销。Java 刷新后旧 access 仍有效
   （对齐场景 `auth.protected.valid-token` 上 Java 200 / Rust 401）。前端必须在
@@ -929,9 +932,10 @@ Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` �
 - **`ICON_PROXY_BASE` 图片地址改写**（Rust 独有，Java 无对应物；上文 2026-10 第二波
   的说明自本波起以这里为准）：
   - 未设置 / 空白 / 仅斜杠 = 关闭。输出形态
-    `{ICON_PROXY_BASE}/cdn/img-proxy?u=<源 URL>`。触发条件是地址含开发期 MinIO
-    图床的 host（无 CORS 头，浏览器端 fetch 会被拦截）；改写结果的 host 必须在
-    `/cdn/img-proxy` 的白名单内（router 单测钉住）。
+    `{ICON_PROXY_BASE}/cdn/img-proxy?u=<源 URL>`。触发条件是地址含 `ICON_PROXY_HOSTS`
+    （逗号分隔；默认为开发期 MinIO 图床——无 CORS 头，浏览器端 fetch 会被拦截；
+    设置后替换默认列表，迁移到 RustFS 等新对象存储时把新旧 host 一并列出）中的
+    任一 host；触发 host 同时都在 `/cdn/img-proxy` 的白名单内（router 单测钉住）。
   - **幂等**：已是代理形态的地址先解回源站再按当前 base 重新包裹，不会二次包裹。
     管理端把上传返回的 `fileUrl` 原样当图标地址提交后，读回的仍是恰好一层；
     历史上被包裹多层的地址在读取时自愈（至多 4 层收敛为一层，更深的病态嵌套原样
@@ -954,6 +958,13 @@ Java 侧没有这两个域；以下是把它们拉到与 `icon` / `icon_type` �
   「未配置 MinIO」的状态运行，所有上传一直报「服务器参数错误，无法上传图片」
   直到重启。现在建桶失败后会复查一次，桶已存在即视为就绪（随后的匿名读策略
   是幂等的 PUT）。
+
+- **已存在桶的匿名读策略**：此前策略只在 `create_bucket` 之后挂，首次启动前就已
+  存在的桶（如迁移到其他 S3 兼容存储时用 `mc mirror` 恢复的桶）永远挂不上，图片
+  直链一律 403。现在每次启动都读取已存在桶的策略：完全没有策略才挂匿名读；
+  已有策略——无论是已授予全桶匿名 `s3:GetObject`，还是运维的 IP 白名单 / CDN
+  专用规则——一律**原样保留**，不授予匿名读时只告警。已存在桶的策略失败不会
+  禁用 MinIO（上传照常），只有新建桶仍 fail-closed。
 
 ### 分页与列表过滤
 
@@ -1115,7 +1126,7 @@ CDN 重定向、SQL 日志、single-flight）。本波清理剩下的 P3，并�
 
 - **时间戳一律以整数出线**（P3-02）。Java 侧 `createTime` / `updateTime` 等是
   `Timestamp`，fastjson2 写成毫秒 `Long`（`1686500671185`）；Rust 侧同一数值是
-  `f64`，此前被 serde_json 写成 `1686500671185.0`。现在全部 VO 的毫秒时间字段
+  `f64`，此前被 `serde_json` 写成 `1686500671185.0`。现在全部 VO 的毫秒时间字段
   （`*_time`、`time`、`lastLoginTime`、`validTimeStart` / `End` 等 38 处，含
   `ScoreSample.time`）按整数序列化；带小数或超出 i64 的值保持浮点形态。
   反序列化不变（请求侧仍按 Jackson 口径接受数字与数字字符串）。
@@ -1183,6 +1194,7 @@ Visitor / MapUser 隐去 `qq` / `phone` / `remark`；公告有效期解析失败
 （`GCS_TEST_DB` 下拒绝 `public`，要求 `DB_SCHEMA` 以 `gcs_test` / `migchain` 开头，
 并拒绝非回环 `DB_HOST`，除非 `GCS_TEST_ALLOW_REMOTE=true`）；`tag` / `item_type_link` /
 `item_area_public` / `tag_type_link` 加部分唯一索引。
+
 ## 跟进事项
 
 - 上述差距项排入迭代 backlog（见根目录 `PLAN.md`），

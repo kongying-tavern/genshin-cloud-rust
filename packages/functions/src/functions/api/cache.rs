@@ -60,9 +60,9 @@ pub async fn do_delete_common_item_cache(auth: AuthInfo) -> Result<CommonRespons
 /// 清除图标标签缓存（历史路由别名，对应 Java `DELETE /api/cache/icon`）。
 ///
 /// 进程内没有独立的「icon_tag 缓存」——标签域唯一的缓存就是 `tag_doc` 的
-/// BinaryMD5 档案（moka `tag:all` / `tag:result` + Redis 结果缓存，见
-/// `binary_doc`），所以这里的清除 = `invalidate_all`：进程内 moka 全量丢弃 +
-/// Redis epoch 自增让各副本的旧结果同时失效。此前只广播 WS、不失效缓存，
+/// BinaryMD5 档案（moka `tag:all` / `tag:result`，见 `binary_doc`），所以这里
+/// 的清除 = `invalidate_all`：进程内 moka 全量丢弃 + epoch 推进让旧结果立即不可
+/// 达。此前只广播 WS、不失效缓存，
 /// 同一 TTL 窗口内客户端会一直拿到旧的 md5。`tags` 参数（要清除的 tag 名
 /// 列表）无法映射为部分失效——blob 是整包数据，只能整体重建。
 /// Java `CacheService` 仅有四个 `*BinaryPurged` 事件，无

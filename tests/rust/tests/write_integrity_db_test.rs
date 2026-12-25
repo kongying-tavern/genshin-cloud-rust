@@ -108,8 +108,8 @@ async fn pinned_map() -> Option<DatabaseConnectionMap> {
         .expect("GCS_TEST_DB is set, but the pinned pool failed to connect");
     Some(DatabaseConnectionMap {
         pg_conn,
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     })
 }
 

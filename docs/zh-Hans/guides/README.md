@@ -16,7 +16,8 @@ functions → router` 自底向上分层，逐层单向依赖。
 | --- | --- |
 | Web 框架 | `axum` 0.8（含 `macros`、`multipart`、`ws`） |
 | ORM | `sea-orm` 2.x（PostgreSQL，经 `sqlx`，`runtime-tokio-rustls`） |
-| 缓存 | `redis` 1.x |
+| 会话存储 | `kirino` 0.14（PostgreSQL 后端） |
+| 缓存 | `moka` 0.12（进程内） |
 | 对象存储 | `minio` 0.4 |
 | 鉴权 | `jsonwebtoken` 12 + `bcrypt` 0.19 |
 | 运行时 | `tokio`（`full`） |

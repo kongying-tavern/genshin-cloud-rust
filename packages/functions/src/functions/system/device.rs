@@ -232,17 +232,15 @@ pub async fn do_update(
     // 冲突走业务错误（其余 update 端点同口径）。
     device_model::Entity::update_safety_strict(am, pg).await?;
 
-    // 封禁/解封状态变化后吊销该用户**全部** Redis 会话（粗粒度：踢全端，不
-    // 区分设备——会话 key 是 `jwt:access/refresh:{uid}:{jti}`，没有设备→jti
-    // 映射，无法按设备精确吊销）。封禁场景是安全必须：已签发的 access（15
-    // 天）/refresh（30 天）若不吊销，`block_disallow_*` 只挡新登录、旧 token
-    // 在 Redis 会话缓存有效期内照常可用；解封场景同样强制重新登录。封禁是
-    // 低频管理动作，踢全端可接受。
+    // 封禁/解封状态变化后吊销该用户**全部**会话（粗粒度：踢全端，不区分
+    // 设备——会话按 jti 存放，没有设备→jti 映射，无法按设备精确吊销）。封禁
+    // 场景是安全必须：已签发的 access（30 分钟）/refresh（30 天）若不吊销，
+    // `block_disallow_*` 只挡新登录、旧 token 在有效期内照常可用；解封场景
+    // 同样强制重新登录。封禁是低频管理动作，踢全端可接受。
     //
     // 失败语义（round-10 N-15）：与 user.rs 的四处调用点一致——
-    // `revoke_user_sessions` 在 `REDIS_REQUIRED` 开启时把 Redis 故障向上传播，
-    // 这里不能再 `let _ =` 吞掉（否则封禁报成功、令牌却未吊销）；
-    // `REDIS_REQUIRED` 关闭时它自身降级并记 ERROR。
+    // `revoke_user_sessions` 在 PG 会话存储下把存储故障向上传播，这里不能再
+    // `let _ =` 吞掉（否则封禁报成功、令牌却未吊销）。
     if let Some(status) = status
         && old_status != status
         && let Some(uid) = user_id
