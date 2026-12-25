@@ -284,8 +284,8 @@ fn auth(id: i64, role: SystemUserRole) -> AuthInfo {
 fn db_map(mock: sea_orm::MockDatabase) -> DatabaseConnectionMap {
     DatabaseConnectionMap {
         pg_conn: mock.into_connection(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     }
 }
 
@@ -1995,7 +1995,11 @@ async fn marker_link_list_matches_java_vo_with_nullable_extra() {
         // item（marker_item_map 取 icon）→ item_area_map → area_flag_maps →
         // 点位原始 flag。零值夹具让三个点位都落在「可见」集合里，从而保住
         // grp-1 的关联（本用例测的是 VO 形状）。
-        .append_query_results([vec![marker_id_row(10), marker_id_row(20), marker_id_row(30)]])
+        .append_query_results([vec![
+            marker_id_row(10),
+            marker_id_row(20),
+            marker_id_row(30),
+        ]])
         .append_query_results([vec![
             marker_item_link_row(1, 10, 1),
             marker_item_link_row(2, 20, 1),

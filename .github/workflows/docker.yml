@@ -19,6 +19,10 @@ permissions:
 jobs:
   build:
     name: Build image
+    outputs:
+      # metadata-action 的 version：tag 推送为语义化版本（1.2.3），master 推送为
+      # sha-<短哈希>。下游 deploy job 用它部署「刚发布的那个 tag」。
+      image_tag: ${{ steps.meta.outputs.version }}
     # 镜像构建与发布严格只属于官方仓库（kongying-tavern）：fork 上的
     # GITHUB_TOKEN 没有官方组织包的写权限，push 只会白跑并失败。因此
     # fork 上仅保留 PR 构建校验（分支保护的必需检查），master/tag push
@@ -69,3 +73,21 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy:
+    name: Trigger deploy
+    needs: build
+    # 部署跟着 GitHub Release 走：只有推 `v*` tag（发布 Release 即产生）才自动部署，
+    # master 推送只发镜像、不上线。仓库变量 DEPLOY_AUTO=true 时才串联；手动部署与
+    # 回滚走 deploy.yml 的 workflow_dispatch。fork 上 build 被跳过，本 job 随之跳过。
+    if: >-
+      github.event_name == 'push'
+      && startsWith(github.ref, 'refs/tags/v')
+      && github.repository == 'kongying-tavern/genshin-cloud-rust'
+      && vars.DEPLOY_AUTO == 'true'
+    uses: ./.github/workflows/deploy.yml
+    with:
+      image_tag: ${{ needs.build.outputs.image_tag }}
+    permissions:
+      contents: read
+    secrets: inherit

@@ -34,7 +34,7 @@ axum Router（tower 中间件链：tracing / CORS / ExtractAuthInfo）
 SafeEntityTrait  packages/utils/src/db_operations.rs
   │   find_safety / update_safety / delete_safety（软删除 + 乐观锁）
   ▼
-sea-orm ─► PostgreSQL      redis（缓存）      minio（对象存储）
+sea-orm ─► PostgreSQL（数据 + 令牌会话）      moka（进程内缓存）      minio（对象存储）
 ```
 
 对应的 mermaid 图：
@@ -48,10 +48,8 @@ flowchart TD
     E -- yes --> R[CommonResponse]
     E -- no --> F[SafeEntityTrait]
     F --> PG[(PostgreSQL)]
-    F --> RD[(Redis)]
     F --> MN[(MinIO)]
     PG --> R
-    RD --> R
     MN --> R
     R --> Z[HTTP Response]
 ```
@@ -70,13 +68,11 @@ handler 用它把并发冲突暴露给客户端，删除按 id 仍保持容忍�
 `ActiveModelBehavior::before_delete` 改为直接报错，从而在运行期禁止硬删除。
 这套模式是 Rust 侧对 Java 侧 `BaseEntity` + MyBatis-Plus 逻辑删除/乐观锁的对齐实现。
 
-## Redis 与 MinIO 集成点
+## 会话存储与 MinIO 集成点
 
-- **Redis**：`packages/functions/src/functions/api/cache.rs` 暴露按域的缓存刷新端点
+- **会话存储**（`token_store`，`SESSION_STORE`）：每个 access / refresh 令牌（`jti`）的服务端状态。每次鉴权都要求 jti 仍在存储里，缺失即已吊销（登出 / 踢人 / 改密 / 刷新轮换）；存储无法应答时，`required` 的实现直接拒绝。同一个 `TokenStore` 端口有两个实现：`pg`（默认；Kirino 的 PostgreSQL 会话 + 单次凭证存储，走业务连接池，表 `rbac_sessions` / `kirino_subject_versions` / `oauth_refresh_tokens` 由迁移建好；重启不丢会话，多副本一致，恒 fail-closed）、`memory`（单进程参考实现，仅测试）。
 
-（area、item、marker、`icon_tag`、notice 等），`router/src/routes/api/cache/`
-对应路由。`*_doc` 归档页经 moka 进程内缓存 + Redis 二级缓存加速，命中时
-零数据库查询（见 [BinaryMD5 归档导出](../designs/binarymd5-archive-export.md)）。
+- **进程内缓存（不需要 Redis）**：登录 / IP 限流是有界的进程内固定窗口计数；BinaryMD5 档案页缓存在 moka 里，键中带 epoch 计数（`invalidate_all` 推进 epoch，见 [BinaryMD5 归档导出](../designs/binarymd5-archive-export.md)）。`packages/functions/src/functions/api/cache.rs` 暴露按域的缓存刷新端点（area、item、marker、`icon_tag`、notice 等），`router/src/routes/api/cache/` 对应路由。多副本部署下限流与缓存按副本独立。
 
 - **MinIO**：`router/src/routes/api/res/upload.rs` 处理资源上传（图标、图片等）。
 
@@ -86,23 +82,23 @@ handler 用它把并发冲突暴露给客户端，删除按 id 仍保持容忍�
   PostgreSQL 实时生成 GZIP 压缩的 JSON 数据，以压缩字节的 MD5 为键供客户端
   增量同步（对应 Java 侧 BinaryMD5 压缩归档管线）。
 
-本地默认地址为 `127.0.0.1:5432`（Postgres）与 `127.0.0.1:6379`（Redis，档案
-结果缓存固定使用 1 号库）；MinIO 保持默认 `http://localhost:9000`——配套的
-`docker-compose` 栈见 `dev.compose.yml`。
+本地默认地址为 `127.0.0.1:5432`（Postgres，会话表也在这个 schema 里）；MinIO
+保持默认 `http://localhost:9000`——配套的 `docker-compose` 栈见 `dev.compose.yml`。
 
 ## 配置开关
 
 布尔环境开关由同一张真值表解析（`packages/utils/src/env_flags.rs`）。默认关闭的
-开关（`REDIS_REQUIRED`、`SKIP_ACCESS_POLICY`、`JWT_ACCEPT_HS256`、
-`TRUST_PROXY_HEADERS`）只有 `1` / `true` / `yes` / `on`（去首尾空白、大小写不敏感）
-才开启；默认开启的 `WS_AUTH_REQUIRED` 只有 `0` / `false` / `no` / `off` 才关闭。
-其余写法一律保持默认——`REDIS_REQUIRED=TRUE` 不会静默保持关闭，
-`TRUST_PROXY_HEADERS=false` 不会静默信任可伪造的请求头。
+开关（`SKIP_ACCESS_POLICY`、`JWT_ACCEPT_HS256`、`TRUST_PROXY_HEADERS`）只有
+`1` / `true` / `yes` / `on`（去首尾空白、大小写不敏感）才开启；默认开启的
+`WS_AUTH_REQUIRED` 只有 `0` / `false` / `no` / `off` 才关闭。其余写法一律保持默认
+——`TRUST_PROXY_HEADERS=False` 不会静默信任可伪造的请求头，`WS_AUTH_REQUIRED=No`
+不会静默跳过握手校验。
 
 `TRUST_PROXY_HEADERS` 开启后依次从 `X-Real-IP`、`X-Forwarded-For` 取客户端地址；
 不是 IP 地址的值被忽略并试下一个候选，都不可用则回退连接地址。
 
-图片地址改写（`ICON_PROXY_BASE`）位于 `functions/src/functions/api/mod.rs`，只在
+图片地址改写（`ICON_PROXY_BASE`；触发 host 来自 `ICON_PROXY_HOSTS`，默认为旧开发期
+MinIO 图床）位于 `functions/src/functions/api/mod.rs`，只在
 构建响应时施加——图标列表 / 单个 VO、`icon_doc` 与 `tag_doc` 档案、标签单个 / 列表
 VO、上传返回的 `fileUrl`——从不改写库里的值，并且幂等：已经是 `/cdn/img-proxy`
 形态的地址先解回源站再包裹，重复提交代理地址不会再嵌套一层。

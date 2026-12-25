@@ -80,8 +80,8 @@ fn auth(id: i64, role: SystemUserRole) -> AuthInfo {
 fn db_map(mock: sea_orm::MockDatabase) -> DatabaseConnectionMap {
     DatabaseConnectionMap {
         pg_conn: mock.into_connection(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     }
 }
 

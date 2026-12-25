@@ -55,10 +55,8 @@ pub(super) fn ensure_hidden_flag_allowed(auth: &AuthInfo, flag: i32) -> Result<(
     }
 }
 
-/// 图片直链代理改写的触发 host：开发期 MinIO 图床（无 CORS 头，浏览器端
-/// fetch 会被拦截，须经本后端 `/cdn/img-proxy` 转发）。触发判定为**子串
-/// 匹配**——改写只在本后端生成，触发 host 与 `/cdn/img-proxy` 白名单
-/// （`packages/router/src/routes/cdn.rs`）保持同一 host 集合。
+/// `ICON_PROXY_HOSTS` 未设置时的默认图床 host：开发期 MinIO（无 CORS 头，
+/// 浏览器端 fetch 会被拦截，须经本后端 `/cdn/img-proxy` 转发）。
 pub const IMAGE_PROXY_TRIGGER_HOST: &str = "ddns.minemc.top";
 /// 本后端图片代理路由的 path + query 前缀（改写输出的固定形态）。
 const IMAGE_PROXY_ROUTE: &str = "/cdn/img-proxy?u=";
@@ -75,23 +73,97 @@ fn image_proxy_base() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// 图片直链代理改写（`ICON_PROXY_BASE` 设置时生效，读取环境变量的入口）。
+/// 图片直链代理改写的触发 host 列表：`ICON_PROXY_HOSTS`（逗号分隔）。
+///
+/// 设置后**替换**默认列表 [`IMAGE_PROXY_TRIGGER_HOST`]——迁移到新图床（如
+/// RustFS）时把新 host 与旧 host 一并列出，库里历史直链才会继续被改写。
+/// 条目归一化为**裸 host**（去空白、小写、去 scheme / 端口）：`https://img.example.com:9000/x`
+/// 与 `img.example.com:9000` 都归一为 `img.example.com`——改写按子串匹配不受
+/// 影响，而 `/cdn/img-proxy` 白名单比对的是解析后的 host（无端口），不归一化
+/// 的话带端口的条目会被改写却永远 403。解析不出 host 的条目丢弃；全部丢弃 /
+/// 未设置 / 空白回退默认列表。改写只在本后端生成，白名单
+/// （`packages/router/src/routes/cdn.rs`）读同一变量，host 集合不会漂移。
+pub fn parse_image_proxy_hosts(raw: Option<&str>) -> Vec<String> {
+    let (mut hosts, _) = normalize_proxy_hosts(raw);
+    if hosts.is_empty() {
+        hosts = vec![IMAGE_PROXY_TRIGGER_HOST.to_string()];
+    }
+    hosts
+}
+
+/// 条目归一化（语义见 [`parse_image_proxy_hosts`]），返回 `(hosts, 丢弃条目数)`。
+fn normalize_proxy_hosts(raw: Option<&str>) -> (Vec<String>, usize) {
+    let mut hosts = Vec::new();
+    let mut dropped = 0;
+    for entry in raw.into_iter().flat_map(|r| r.split(',')) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        match normalize_proxy_host(entry) {
+            Some(host) => hosts.push(host),
+            None => dropped += 1,
+        }
+    }
+    (hosts, dropped)
+}
+
+/// 单个条目 → 裸 host：先按 URL 解析（带 scheme 的写法），失败再补 `http://`
+/// 重试（裸 host 或 `host:port`——`host:9000` 直接解析会被当成 scheme）。
+fn normalize_proxy_host(entry: &str) -> Option<String> {
+    let via_url = |candidate: &str| {
+        reqwest::Url::parse(candidate)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    };
+    via_url(entry)
+        .or_else(|| via_url(&format!("http://{entry}")))
+        .filter(|host| !host.is_empty())
+}
+
+/// 读取 `ICON_PROXY_HOSTS`（语义见 [`parse_image_proxy_hosts`]）；有条目解析不出
+/// host 时记一条 warn，便于运维发现配置写错。
+pub fn image_proxy_trigger_hosts() -> Vec<String> {
+    let Some(raw) = std::env::var("ICON_PROXY_HOSTS").ok() else {
+        return parse_image_proxy_hosts(None);
+    };
+    let (mut hosts, dropped) = normalize_proxy_hosts(Some(&raw));
+    if dropped > 0 {
+        tracing::warn!(
+            "ICON_PROXY_HOSTS dropped {dropped} entry(ies) that do not resolve to a host; \
+             write bare hostnames such as img.example.com"
+        );
+    }
+    if hosts.is_empty() {
+        hosts = vec![IMAGE_PROXY_TRIGGER_HOST.to_string()];
+    }
+    hosts
+}
+
+/// 图片直链代理改写（`ICON_PROXY_BASE` 设置时生效，读取环境变量的入口；
+/// 触发 host 来自 `ICON_PROXY_HOSTS`）。
 ///
 /// 语义（Rust 独有功能，无 Java 基线，要求**幂等**）：
 /// - 未设置 `ICON_PROXY_BASE`：原样返回；
-/// - 源站地址（含触发 host 子串）→ 包裹为本后端代理地址
+/// - 源站地址（含任一触发 host 子串）→ 包裹为本后端代理地址
 ///   `{ICON_PROXY_BASE}/cdn/img-proxy?u=<pct-encoded>`；
 /// - 已经是本代理形态的地址（含历史缺陷产生的多层包裹）→ 解到最内层
 ///   源站地址后按当前 base 重新包裹，即收敛为**恰好一层**；
 /// - 其余地址原样返回。`rewrite(rewrite(x)) == rewrite(x)` 对所有输入成立。
 pub fn rewrite_image_url(url: &str) -> String {
     let base = image_proxy_base();
-    rewrite_image_url_with_base(url, base.as_deref())
+    let hosts = image_proxy_trigger_hosts();
+    rewrite_image_url_with_hosts(url, base.as_deref(), &hosts)
 }
 
-/// [`rewrite_image_url`] 的纯函数形式（base 由调用方显式传入，便于单测）。
+/// [`rewrite_image_url`] 的纯函数形式（base 与触发 host 列表由调用方显式
+/// 传入，便于单测；生产入口读 `ICON_PROXY_BASE` / `ICON_PROXY_HOSTS`）。
 /// base 同样做规范化（去首尾空白与尾斜杠），与环境变量入口语义一致。
-pub fn rewrite_image_url_with_base(url: &str, proxy_base: Option<&str>) -> String {
+pub fn rewrite_image_url_with_hosts(
+    url: &str,
+    proxy_base: Option<&str>,
+    trigger_hosts: &[String],
+) -> String {
     let base = proxy_base
         .map(str::trim)
         .map(|s| s.trim_end_matches('/'))
@@ -99,10 +171,10 @@ pub fn rewrite_image_url_with_base(url: &str, proxy_base: Option<&str>) -> Strin
     let Some(base) = base else {
         return url.to_string();
     };
-    // 不含触发 host 的地址直接放行。本代理包裹层内层是 pct-encoded 的源站
-    // URL（host 子串在编码后原样保留），因此该判定同时覆盖「源站直链」与
-    // 「本代理地址」两类输入。
-    if !url.contains(IMAGE_PROXY_TRIGGER_HOST) {
+    // 不含任何触发 host 的地址直接放行。本代理包裹层内层是 pct-encoded 的
+    // 源站 URL（host 子串在编码后原样保留），因此该判定同时覆盖「源站直链」
+    // 与「本代理地址」两类输入。
+    if !trigger_hosts.iter().any(|host| url.contains(host.as_str())) {
         return url.to_string();
     }
     let mut current = url.to_string();
@@ -148,13 +220,14 @@ pub fn rewrite_image_url_value(v: Option<serde_json::Value>) -> Option<serde_jso
     let Some(base) = image_proxy_base() else {
         return v;
     };
+    let hosts = image_proxy_trigger_hosts();
     match v {
         Some(serde_json::Value::Object(map)) => Some(serde_json::Value::Object(
             map.into_iter()
                 .map(|(k, val)| {
                     let val = match val {
                         serde_json::Value::String(s) => serde_json::Value::String(
-                            rewrite_image_url_with_base(&s, Some(base.as_str())),
+                            rewrite_image_url_with_hosts(&s, Some(base.as_str()), &hosts),
                         ),
                         other => other,
                     };

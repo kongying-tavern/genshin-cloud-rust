@@ -3,22 +3,19 @@
 # Spin up with:
 #   docker compose -f tests/docker/docker-compose.e2e.yml up -d
 #
-# Provides PostgreSQL + MinIO + Redis for the DB-backed tests in tests/rust/.
+# Provides PostgreSQL + MinIO for the DB-backed tests in tests/rust/. The
+# backend needs no Redis (token sessions live in Postgres via SESSION_STORE=pg).
 # Tests are gated on env vars (not #[ignore]) and fail closed when enabled:
 #   - GCS_TEST_DB=1: Postgres is required (connection failures panic instead of
 #     skipping), and a test-schema guard requires DB_SCHEMA to start with
 #     `gcs_test` or `migchain` (and DB_HOST to be loopback, unless
 #     GCS_TEST_ALLOW_REMOTE=true). e.g.
 #     `GCS_TEST_DB=1 DB_SCHEMA=gcs_test_local DB_PASSWORD=genshin_map cargo test -p genshin-cloud-tests --test user_db`.
-#   - GCS_TEST_REDIS=1: Redis is required for `redis_cache_db` and `api_db`'s
-#     OAuth session assertions (missing/unreachable Redis panics instead of
-#     degrading).
 #   - `res_db` requires MinIO (`MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` /
 #     `MINIO_BASE_URL`) whenever `GCS_TEST_DB=1` is set — run it against this
 #     full compose stack (not in CI).
-# The CI `DB integration` job provisions Postgres + Redis with both
-# `GCS_TEST_DB=1` and `GCS_TEST_REDIS=1` and excludes `res_db` (MinIO stays
-# local-only).
+# The CI `DB integration` job provisions Postgres with `GCS_TEST_DB=1` and
+# excludes `res_db` (MinIO stays local-only).
 
 services:
   postgres:
@@ -50,16 +47,6 @@ services:
       - miniodata:/data
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "6379:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10

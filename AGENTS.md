@@ -174,28 +174,34 @@ bump 补丁 PR（除非用户明确要求）。
 - 真库集成测试门控与本地并行约束（本地可用 `tests/docker/docker-compose.e2e.yml`
   起库，或对照 CI 的 `DB integration` job）：
   - `GCS_TEST_DB` 未设置时真库测试跳过；**设置后连不上 Postgres 直接失败**
-    （fail-closed，不再静默算通过）。
-  - `GCS_TEST_REDIS`：设置后 Redis 缺失 / 不可达 / PING 失败同样直接失败；
-    未设置时降级并打印提示。
+    （fail-closed，不再静默算通过）。后端与测试都不需要 Redis（令牌会话在
+    PostgreSQL：`SESSION_STORE=pg`）。
   - `res_db` 在 `GCS_TEST_DB` 开启时需要 MinIO（缺失直接失败），需在本地全栈
     compose 下运行；CI 的 `DB integration` job 不提供 MinIO，不跑 `res_db`。
-  - CI 的 `DB integration` job 携带 `GCS_TEST_DB=1 GCS_TEST_REDIS=1`、
-    `DB_HOST=127.0.0.1` / `REDIS_HOST=127.0.0.1` 与 `DB_SCHEMA=gcs_test_ci`，
-    跑 `user_db`、`api_db`、`redis_cache_db`、`write_integrity_db`、
+  - CI 的 `DB integration` job 携带 `GCS_TEST_DB=1`、`DB_HOST=127.0.0.1` 与
+    `DB_SCHEMA=gcs_test_ci`，跑 `user_db`、`api_db`、`write_integrity_db`、
     `write_validation`、`oauth_client_db`、`system_contract_db`、`tag_domain`、
     `score_parity_test`、`marker_create_validation`、`login_policy_db`、
-    `migration_chain_test` 十二个二进制（`res_db` 需要 MinIO，不在该 job 内）。
+    `migration_chain_test`、`session_store_db` 十二个二进制（`res_db` 需要
+    MinIO，不在该 job 内）。
   - **测试库门禁**（round-9 P2 / round-10 N-07）：`GCS_TEST_DB` 开启时，
     `DB_SCHEMA` 必须匹配 `^(gcs_test|migchain)` 前缀（防误删 `genshin_map` /
     `public` 等真实 schema），且 `DB_HOST` 必须是回环地址；非回环需显式
     `GCS_TEST_ALLOW_REMOTE=true`。本地跑真库测试请设 `DB_SCHEMA=gcs_test_local`。
   - **本地并行跑多个工作区时**，每个 runner 必须使用**独占的 `DB_SCHEMA`**
-    （真库测试会删并重建所配置 schema 里的表）**和独占的 Redis 实例**：后端把
-    档案结果缓存在 Redis 1 号库（库号硬编码在 `packages/database/src/lib.rs`，
-    没有环境变量可改），键形如 `binmd5:result:{epoch}:…`，不同 schema 共用
-    同一个 Redis 会互相读到对方的档案分页，造成假失败或假通过。
-  - Windows 上跑真库测试同样须连 IPv4 回环地址（`DB_HOST` / `REDIS_HOST`
-    缺省已是 `127.0.0.1`；若显式设置请用 `127.0.0.1` 而非 `localhost`）。
+    （真库测试会删并重建所配置 schema 里的表；会话表与 BinaryMD5 档案缓存按
+    进程隔离，不需要独占的 Redis）。
+  - Windows 上跑真库测试同样须连 IPv4 回环地址（`DB_HOST` 缺省已是
+    `127.0.0.1`；若显式设置请用 `127.0.0.1` 而非 `localhost`）。
+
+- **禁止在远程 dev / 测试服务器上做编译或发布**（2026-12-17 事故规则）：
+  不要再在远端机器上 `cargo build` / `docker build` / `docker compose up` /
+  `init_db`。那台服务器同时跑着 Java 栈与 rust 后端（共享 PG / 网络），
+  在它上面编译（占内存/CPU）或重建容器会与正在运行的服务冲突，曾导致
+  `gsapi-postgres16` 被重置、数据目录被清空（靠部署前 `pg_dump` 才恢复）。
+  编译、镜像构建、迁移与发布一律在本地 / CI 完成，远程测试服务器只做
+  **只读**验证；部署前必须先拍 `pg_dump` 并记录基线行数，任何变更前先确认
+  服务器负载与运行中的容器栈。
 
 - **绑定宽度规则**：与实体列比较的整数字面量必须带列宽后缀（`-1i64` /
   `0i32`）。sqlx 按 SQL 文本缓存预编译语句且命中后不再核对参数类型，同一

@@ -165,18 +165,18 @@ Rust 侧已在 `binary_doc.rs` 落地**双层缓存**，语义与 Java 对齐并
 `RESULT_CACHE`（容量 64）缓存整个域的页集合，保证 `list_page_bin_md5` 热命中时
 **零数据库查询**，不必重新全表扫描；
 
-- **Redis 二级缓存**：域页集合序列化后写入 Redis（TTL 与进程内缓存一致，均为
+- **结果级缓存**：域页集合缓存在第二个 moka 缓存里（TTL 与页缓存一致，均为
 
-3600s），多副本部署时任一副本算过、其他副本直接命中；
+3600s），`list_page_bin_md5` 热命中时无需重扫数据库；
 
 - **epoch 版本化失效**：数据写入后由 `cache.rs` 的域刷新端点触发（见
 
-[架构概览](../guides/architecture.md#redis-与-minio-集成点)）：刷新时对
-`binmd5:epoch` 执行 INCR，所有副本据此丢弃陈旧拷贝，无需逐键扫描删除。
+[架构概览](../guides/architecture.md#会话存储与-minio-集成点)）：刷新时推进进程内的
+epoch 计数（`binary_doc::cache_epoch`），它是每个缓存键的一部分，旧拷贝立即不可达，
+无需逐键扫描删除。缓存按进程隔离（后端不需要 Redis）：多副本部署下每个副本各一份。
 
-与 Java 的差异主要有两点：Rust 缓存带 TTL（1 小时）兜底，防止刷新端点漏调时数据
-无限期陈旧；Redis 二级缓存让多副本共享计算结果，而 Caffeine 是纯单实例的进程内
-缓存。
+与 Java 的差异：Rust 缓存带 TTL（1 小时）兜底，防止刷新端点漏调时数据无限期陈旧；
+Caffeine 则是纯单实例的进程内缓存、写入后只在刷新任务里整体重建。
 
 ## 6. 与 hidden_flag 的耦合（重要）
 
@@ -194,7 +194,7 @@ Rust 侧已在 `binary_doc.rs` 落地**双层缓存**，语义与 Java 对齐并
 | `MarkerDaoImpl.refreshMarkerBinaryList` | `marker_doc::do_list_page_bin_md5` / `do_list_page_bin` |
 | `ItemDaoImpl.refreshItemBinaryList` | `item_doc::do_list_page_bin_md5` / `do_list_page_bin` |
 | `MarkerLinkageDocController` | `marker_link_doc::do_all_list_bin_md5` 等 |
-| Caffeine `neverRefreshCacheManager` | moka 进程内缓存 + Redis 二级缓存（TTL 3600s，epoch 版本化失效，见[第 5 节](#5-java-vs-rust缓存层的实现差异)） |
+| Caffeine `neverRefreshCacheManager` | moka 进程内页缓存 + 结果缓存（TTL 3600s，epoch 版本化失效，见[第 5 节](#5-java-vs-rust缓存层的实现差异)） |
 | `BinaryMD5Vo { md5, time }` | `BinaryMd5Vo { md5, time }`（`serde camelCase`） |
 
 切页边界（`id / 3000`）、flag 分组顺序与 JSON 键字母序对齐 Java，但压缩字节与
@@ -206,7 +206,7 @@ MD5 仅在同一实现内稳定，不得跨后端复用为缓存键；前端按�
 
 ## 8. 已知简化与后续待办
 
-- **冷启动的计算成本**：moka 与 Redis 双层缓存保证了热命中零数据库查询，但缓存
+- **冷启动的计算成本**：moka 双层缓存保证了热命中零数据库查询，但缓存
 
 全冷（或 TTL 过期后的首个请求）时仍要全表扫描 + 全量压缩。可考虑把
 「MD5 → 压缩字节」的映射在数据写入时就预算好落库，避免读时计算。

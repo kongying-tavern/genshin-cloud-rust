@@ -6,6 +6,8 @@
 - master push → 自动构建并推送 `latest` + `sha-<短哈希>`
 - 打 tag（`git tag v1.2.3 && git push --tags`）→ 额外推送 `1.2.3` / `1.2` / `1` / `latest`
 - PR 只构建不推送
+- 镜像内含 `_router`（服务进程）与 `_migration`（schema 迁移 CLI，默认 `status` 只读）
+- 发布 GitHub Release（推 `v*` tag）后可自动部署到目标机器：见第七节
 
 ## 二、部署（目标服务器）
 
@@ -32,7 +34,6 @@ docker compose restart gcs-backend
 > `deploy.sh` 在服务健康后会把本次部署的 tag 写回 `.env` 的 `IMAGE_TAG`（已有则替换，
 > 没有则追加）。后续任何 `docker compose up -d`（或容器被重建）都固定在该版本，
 > 不会静默回退到 `:latest`；换版本仍用 `./deploy.sh <tag>`。
->
 > `docker-compose.yml` 为 `gcs-backend` 设置了 `ulimits.nofile = 65536`（容器默认
 > soft limit 只有 1024，低于全局 WebSocket 连接上限 2048）。首次升级到含此项的
 > compose 后需**重建**容器才生效：`./deploy.sh <tag> --force`，然后用
@@ -119,7 +120,7 @@ server {
 ### 容器加固与 `LOG_DIR`
 
 compose 给两个容器都设了 `read_only: true`、`cap_drop: [ALL]` 与
-`no-new-privileges:true`：服务只需要监听端口并访问外部 PG / Redis / MinIO，
+`no-new-privileges:true`：服务只需要监听端口并访问外部 PG / MinIO，
 不需要写根文件系统。副作用是**应用内的文件日志默认写不出来**——未设 `LOG_DIR`
 时应用只写 stderr（`docker logs` 可读），这已是默认行为；若要启用 `LOG_DIR`，
 先在 compose 里把该目录挂成可写卷（`docker-compose.yml` 里有注释示例），
@@ -134,7 +135,15 @@ Java 侧维护——此时什么都不用做。表缺失或没有可用客户端
 401**：这是有意的 fail-closed，不是故障。
 
 1. **建表**（仅全新库）：迁移 `m20261129_000001_oauth_client_details` 按 Java
-   的 DDL 建 `oauth_client_details`（表已存在时为 no-op）。在有源码的机器上执行：
+   的 DDL 建 `oauth_client_details`（表已存在时为 no-op）。镜像内自带 `_migration`，
+   不需要源码与工具链：
+
+   ```bash
+   docker compose run --rm --entrypoint /usr/local/bin/_migration gcs-backend status  # 只读
+   docker compose run --rm --entrypoint /usr/local/bin/_migration gcs-backend up      # 应用
+   ```
+
+   有源码的机器也可以：
 
    ```bash
    cargo run -p _migration -- up        # 应用全部待执行迁移
@@ -222,7 +231,44 @@ COMMIT;
 历史**，服务端要把它扫完——实测在真实数据量上会撞上 60 秒请求超时并回 408。
 饱和是「不回落成今天」的保护，不是一次可以随便发的大范围清理。
 
-## 七、当前线上归属
+## 七、自动化部署触发（与 genshin-cloud-env 配合）
+
+发布 GitHub Release（打 `v*` tag）后可以自动部署到目标机器，目标机器只做 `docker pull` + `compose up`，
+不编译。部署编排在 [kongying-tavern/genshin-cloud-env](https://github.com/kongying-tavern/genshin-cloud-env)
+（`services/api-rust`，与 Java 栈共用 PostgreSQL 与 RustFS；Rust 后端不需要 Redis）：
+
+```text
+打 tag / 发布 GitHub Release
+   └─ .github/workflows/docker.yml  Build image → GHCR（latest + sha-xxxx / X.Y.Z）
+         └─ deploy.yml（workflow_call；仓库变量 DEPLOY_AUTO=true 时串联）
+               └─ SSH → 目标机器：cd genshin-cloud-env && git pull --ff-only
+                     && tools/deploy-rust/deploy-rust.sh deploy <tag>   # pull → 比对 digest → up -d → 等健康
+```
+
+- 手动部署 / 回滚：`gh workflow run deploy.yml -f image_tag=sha-xxxxx`（任意已发布 tag）；
+  外部系统可用 `repository_dispatch`（type `image-published`，`client_payload.image_tag`）。
+- 所需 secrets（放在 GitHub Environment `production`；资源到位后填入，缺任一项工作流
+  直接报错退出，不会半途部署）：
+
+| Secret | 用途 |
+| --- | --- |
+| `DEPLOY_HOST` / `DEPLOY_USER` / `DEPLOY_PORT` | SSH 目标（端口缺省 22） |
+| `DEPLOY_SSH_KEY` | 私钥（目标机器 `authorized_keys` 已含公钥） |
+| `DEPLOY_SSH_KNOWN_HOSTS` | 可选；缺省首次连接 accept-new（TOFU），正式环境请配置 |
+| `DEPLOY_ENV_DIR` | genshin-cloud-env 在目标机器上的路径 |
+
+- 仓库变量：`DEPLOY_AUTO=true` 开启 tag 推送（Release）自动串联；master 推送只发镜像不上线；`DEPLOY_ALLOW_FORK=true` 允许 fork
+  执行部署（默认只允许官方仓库，fork 上 build 本就跳过）。
+- 目标机器前提：Linux + Docker + Compose v2、能访问 `ghcr.io`（防火墙后需给守护进程
+  配代理；镜像是公开包，无需登录）、`.env` 已按 genshin-cloud-env 的 `.env.example` 填好。
+- 迁移**不**随发版自动跑：schema 变更走部署仓库的 `cargo make app-rust-migrate`（先
+  `pg_dump`）。镜像内带 `_migration` 二进制，`status` 子命令只读，也可在本编排里直接用：
+
+```bash
+docker compose run --rm --entrypoint /usr/local/bin/_migration gcs-backend status
+```
+
+## 八、当前线上归属
 
 > 发布/生产状态属于维护者义务：每次正式部署或环境交接后在此登记；「未定」即状态未定，由维护者填写。
 

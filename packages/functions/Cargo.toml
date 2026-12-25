@@ -25,13 +25,20 @@ chrono = { workspace = true }
 encoding_rs = "0.8"
 env_logger = { workspace = true }
 flate2 = { workspace = true }
+# hmac / subtle：DSP（数据防护）签名的 HMAC-SHA256 与常量时间比较。两个 crate
+# 都已在 Cargo.lock 中（hmac 经 sha2 / jsonwebtoken 带入，subtle 经 digest /
+# bcrypt 带入），这里只是声明为直接依赖，不引入新 crate。
+hmac = "^0.12"
+subtle = "^2.6"
 jsonwebtoken = { workspace = true }
 log = { workspace = true }
 md5 = { workspace = true }
 minio = { workspace = true }
 moka = { workspace = true }
 once_cell = { workspace = true }
-redis = { workspace = true }
+# regex-lite：DSP payload / 签名形态的整串匹配（已在 Cargo.lock 中；比 `regex`
+# 更小的二进制体积，与 benches / tests 里的既有用法同一引擎）。
+regex-lite = "^0.1"
 reqwest = { workspace = true }
 sea-orm = { workspace = true }
 serde = { workspace = true }
@@ -52,9 +59,6 @@ uuid = { workspace = true }
 criterion = { version = "^0.8", default-features = false, features = [
   "cargo_bench_support",
 ] }
-# regex-lite: strip FOREIGN KEY constraints from generated DDL in the DB bench
-# seeding (same pattern as the api_db_test helper).
-regex-lite = "^0.1"
 [[bench]]
 name = "diff_snapshot"
 harness = false

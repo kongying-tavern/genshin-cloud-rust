@@ -2,8 +2,8 @@
 //! - `TRUST_PROXY_HEADERS` 显式布尔解析（`false`/`0`/空串/未设置一律不信任；
 //!   `1`/`true`/`yes`/`on` 大小写不敏感才信任）；
 //! - 代理头取值非法（如 `X-Real-IP: not-an-ip`）时忽略并回退，不返回 HTTP 500；
-//! - `REDIS_REQUIRED=true` 在 `db.redis_conn` 为 `None` 时 `oauth_parse_token`
-//!   fail-closed 拒绝而非降级。
+//! - 会话存储 `required` 且不可达时 `oauth_parse_token` fail-closed 拒绝而非降级
+//!   （与后端无关：用测试用的不可达存储锁定端口契约）；真库下走真实会话存储。
 //!
 //! 本测试文件作为独立测试进程运行，进程内环境变量由全局锁串行并经 RAII
 //! 守卫恢复，互不干扰。
@@ -18,7 +18,6 @@ use axum::{
     extract::FromRequestParts,
     http::{Request, StatusCode},
 };
-use redis::AsyncCommands;
 use sea_orm::{DatabaseBackend, MockDatabase};
 use tower::ServiceExt;
 
@@ -29,7 +28,7 @@ use _utils::{jwt::generate_token, types::SystemUserRole};
 const TEST_JWT_SECRET: &str = "config-traps-test-secret-0123456789abcdef";
 
 static TRUST_PROXY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static REDIS_REQUIRED_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SESSION_STORE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// RAII 环境变量守卫：构造时设置/移除指定变量，Drop 时恢复原值（即使断言 panic）。
 struct EnvGuard {
@@ -193,8 +192,8 @@ async fn router_ignores_invalid_proxy_ip_header_end_to_end() {
 
     let db = Arc::new(_database::DatabaseConnectionMap {
         pg_conn: MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     });
     let app = _router::routes::router(db).await.expect("build router");
 
@@ -221,7 +220,7 @@ fn mock_user(id: i64) -> _database::models::system::sys_user::Model {
         creator_id: None,
         updater_id: None,
         del_flag: false,
-        username: "redis-required-tester".into(),
+        username: "session-store-tester".into(),
         password: String::new(),
         nickname: None,
         qq: None,
@@ -233,9 +232,86 @@ fn mock_user(id: i64) -> _database::models::system::sys_user::Model {
     }
 }
 
+/// 测试用「不可达」会话存储：所有操作返回 `Err`（无法判定存在性），`required`
+/// 可配。用来锁定端口契约：required → 调用方 fail-closed；非 required → 降级
+/// 查库。替代了重构前「`redis_conn: None` + `REDIS_REQUIRED`」的组合。
+#[derive(Debug, Clone)]
+struct UnavailableStore {
+    required: bool,
+}
+
+#[async_trait::async_trait]
+impl _database::TokenStore for UnavailableStore {
+    fn required(&self) -> bool {
+        self.required
+    }
+
+    fn kind(&self) -> &'static str {
+        "test-unavailable"
+    }
+
+    async fn ping(&self) -> anyhow::Result<()> {
+        anyhow::bail!("unavailable")
+    }
+
+    async fn put_access(
+        &self,
+        _subject_id: i64,
+        _jti: uuid::Uuid,
+        _payload: &serde_json::Value,
+        _ttl: std::time::Duration,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("unavailable")
+    }
+
+    async fn put_refresh(
+        &self,
+        _subject_id: i64,
+        _jti: uuid::Uuid,
+        _access_jti: uuid::Uuid,
+        _ttl: std::time::Duration,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("unavailable")
+    }
+
+    async fn get_access(
+        &self,
+        _subject_id: i64,
+        _jti: uuid::Uuid,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        anyhow::bail!("unavailable")
+    }
+
+    async fn claim_refresh(
+        &self,
+        _subject_id: i64,
+        _jti: uuid::Uuid,
+    ) -> anyhow::Result<Option<uuid::Uuid>> {
+        anyhow::bail!("unavailable")
+    }
+
+    async fn delete_access(&self, _subject_id: i64, _jti: uuid::Uuid) -> anyhow::Result<()> {
+        anyhow::bail!("unavailable")
+    }
+
+    async fn revoke_all(&self, _subject_id: i64) -> anyhow::Result<()> {
+        anyhow::bail!("unavailable")
+    }
+}
+
+fn store_db(required: bool, pg: sea_orm::DatabaseConnection) -> _database::DatabaseConnectionMap {
+    _database::DatabaseConnectionMap {
+        pg_conn: pg,
+        minio_conn: None,
+        token_store: std::sync::Arc::new(UnavailableStore { required }),
+    }
+}
+
+/// 会话存储 `required` 且不可达时 `oauth_parse_token` fail-closed 拒绝而非降级；
+/// 非 required 时降级（匿名放行、普通用户查库）。与具体后端无关。
 #[tokio::test]
-async fn oauth_parse_token_fails_closed_when_redis_conn_is_none_and_redis_required() {
-    let _lock = REDIS_REQUIRED_LOCK.lock().await;
+async fn oauth_parse_token_fails_closed_when_the_session_store_is_required_and_unavailable() {
+    let _lock = SESSION_STORE_LOCK.lock().await;
     let _ = rustls::crypto::ring::default_provider().install_default();
     // SAFETY: 单二进制测试，仅设置固定测试密钥（与其它用例同值）。
     unsafe {
@@ -262,164 +338,88 @@ async fn oauth_parse_token_fails_closed_when_redis_conn_is_none_and_redis_requir
     .await
     .expect("generate user token");
 
-    // 1) REDIS_REQUIRED=true + redis_conn=None：匿名令牌也必须 fail-closed，不能直接放行
-    {
-        let _guard = EnvGuard::set("REDIS_REQUIRED", Some("true"));
-        let db = _database::DatabaseConnectionMap {
-            pg_conn: MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
-            redis_conn: None,
-            minio_conn: None,
-        };
-        let err = oauth_parse_token(&db, anon_token.clone())
-            .await
-            .expect_err("REDIS_REQUIRED=true with redis_conn=None must reject anonymous token");
-        assert!(
-            err.to_string()
-                .contains("Redis unavailable (REDIS_REQUIRED=true)"),
-            "unexpected error: {err:#}"
-        );
-    }
+    // 1) required + 不可达：匿名令牌也必须 fail-closed，不能直接放行
+    let db = store_db(
+        true,
+        MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
+    );
+    let err = oauth_parse_token(&db, anon_token.clone())
+        .await
+        .expect_err("required store that is unavailable must reject anonymous token");
+    assert!(
+        err.to_string()
+            .contains("Session store unavailable (test-unavailable: required)"),
+        "unexpected error: {err:#}"
+    );
 
-    // 2) REDIS_REQUIRED=true + redis_conn=None：普通用户令牌必须 fail-closed，不能降级查库
-    {
-        let _guard = EnvGuard::set("REDIS_REQUIRED", Some("true"));
-        let db = _database::DatabaseConnectionMap {
-            pg_conn: MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([[mock_user(42)]])
-                .into_connection(),
-            redis_conn: None,
-            minio_conn: None,
-        };
-        let err = oauth_parse_token(&db, user_token.clone())
-            .await
-            .expect_err("REDIS_REQUIRED=true with redis_conn=None must reject user token");
-        assert!(
-            err.to_string()
-                .contains("Redis unavailable (REDIS_REQUIRED=true)"),
-            "unexpected error: {err:#}"
-        );
-    }
+    // 2) required + 不可达：普通用户令牌必须 fail-closed，不能降级查库
+    let db = store_db(
+        true,
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[mock_user(42)]])
+            .into_connection(),
+    );
+    let err = oauth_parse_token(&db, user_token.clone())
+        .await
+        .expect_err("required store that is unavailable must reject user token");
+    assert!(
+        err.to_string()
+            .contains("Session store unavailable (test-unavailable: required)"),
+        "unexpected error: {err:#}"
+    );
 
-    // 3) REDIS_REQUIRED=false + redis_conn=None：允许降级，匿名令牌放行
-    {
-        let _guard = EnvGuard::set("REDIS_REQUIRED", Some("false"));
-        let db = _database::DatabaseConnectionMap {
-            pg_conn: MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
-            redis_conn: None,
-            minio_conn: None,
-        };
-        let (vo, claims) = oauth_parse_token(&db, anon_token)
-            .await
-            .expect("REDIS_REQUIRED=false should degrade for anonymous token");
-        assert_eq!(vo.id, 0);
-        assert_eq!(claims.sub, 0);
-    }
+    // 3) 非 required + 不可达：允许降级，匿名令牌放行
+    let db = store_db(
+        false,
+        MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
+    );
+    let (vo, claims) = oauth_parse_token(&db, anon_token)
+        .await
+        .expect("non-required store that is unavailable should degrade for anonymous token");
+    assert_eq!(vo.id, 0);
+    assert_eq!(claims.sub, 0);
 
-    // 4) REDIS_REQUIRED 未设置 + redis_conn=None：允许降级查库返回用户 VO
-    {
-        let _guard = EnvGuard::set("REDIS_REQUIRED", None);
-        let db = _database::DatabaseConnectionMap {
-            pg_conn: MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([[mock_user(42)]])
-                .into_connection(),
-            redis_conn: None,
-            minio_conn: None,
-        };
-        let (vo, claims) = oauth_parse_token(&db, user_token)
-            .await
-            .expect("unset REDIS_REQUIRED should degrade to DB lookup");
-        assert_eq!(vo.id, 42);
-        assert_eq!(claims.sub, 42);
-    }
+    // 4) 非 required + 不可达：允许降级查库返回用户 VO
+    let db = store_db(
+        false,
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[mock_user(42)]])
+            .into_connection(),
+    );
+    let (vo, claims) = oauth_parse_token(&db, user_token)
+        .await
+        .expect("non-required store that is unavailable should degrade to DB lookup");
+    assert_eq!(vo.id, 42);
+    assert_eq!(claims.sub, 42);
 }
 
-/// REDIS_REQUIRED 与 TRUST_PROXY_HEADERS 用同一张真值表：`TRUE` / `1` / `yes` /
-/// `on` 同样开启 fail-closed。此前它只认小写的 `true`，运维写成 `TRUE` 会被
-/// 静默当成关闭、Redis 不可用时照常降级——与 TRUST_PROXY_HEADERS 的旧陷阱同类。
+/// 真库端到端校验（由 `GCS_TEST_DB=1` 门控；不建表、不删表，只操作单个唯一
+/// UUIDv7 的会话条目并在结束时清理）——走 `connect_db_map()` 的真实会话存储
+/// （`SESSION_STORE`，CI 为 PostgreSQL）：
+/// 1) 条目不存在 → `Token revoked`；
+/// 2) 写入会话后 → 解析成功（缓存的 VO 生效）；
+/// 3) 删除会话后 → 再次拒绝。
 #[tokio::test]
-async fn redis_required_accepts_every_truthy_spelling() {
-    let _lock = REDIS_REQUIRED_LOCK.lock().await;
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    // SAFETY: 单二进制测试，仅设置固定测试密钥（与其它用例同值）。
-    unsafe {
-        std::env::set_var("JWT_SECRET", TEST_JWT_SECRET);
-    }
-    let anon_token = generate_token(
-        chrono::Utc::now(),
-        0,
-        uuid::Uuid::now_v7(),
-        "access",
-        chrono::Duration::hours(1),
-    )
-    .await
-    .expect("generate anon token");
-
-    let no_redis = || _database::DatabaseConnectionMap {
-        pg_conn: MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
-        redis_conn: None,
-        minio_conn: None,
-    };
-
-    for truthy in ["TRUE", "True", "1", "yes", "YES", "on", " true "] {
-        let _guard = EnvGuard::set("REDIS_REQUIRED", Some(truthy));
-        let err = oauth_parse_token(&no_redis(), anon_token.clone())
-            .await
-            .expect_err(&format!(
-                "REDIS_REQUIRED={truthy:?} must fail closed without Redis"
-            ));
-        assert!(
-            err.to_string()
-                .contains("Redis unavailable (REDIS_REQUIRED=true)"),
-            "REDIS_REQUIRED={truthy:?}: unexpected error: {err:#}"
-        );
-    }
-
-    for off in ["", " ", "0", "FALSE", "no", "off", "enabled"] {
-        let _guard = EnvGuard::set("REDIS_REQUIRED", Some(off));
-        oauth_parse_token(&no_redis(), anon_token.clone())
-            .await
-            .expect("REDIS_REQUIRED={off:?} must stay off and degrade for an anonymous token");
-    }
-}
-
-/// 真库 + 真 Redis 端到端校验（由 `GCS_TEST_DB=1` 门控；不建表、不删表，仅读写单个
-/// 唯一 UUIDv7 Redis 键并在结束时清理）：
-/// 1) Redis 可达且键不存在 → `Token revoked`；
-/// 2) 写入会话键后 → 解析成功；
-/// 3) 删除会话键后 → 再次拒绝；
-/// 4) 同一 `pg_conn` 去掉 `redis_conn`（`None`）且 `REDIS_REQUIRED=true` → fail-closed。
-#[tokio::test]
-async fn oauth_parse_token_live_redis_required_db() {
+async fn oauth_parse_token_live_session_store_db() {
     if std::env::var("GCS_TEST_DB").is_err() {
         return;
     }
-    let _lock = REDIS_REQUIRED_LOCK.lock().await;
+    let _lock = SESSION_STORE_LOCK.lock().await;
     let _ = rustls::crypto::ring::default_provider().install_default();
     // SAFETY: 单二进制测试，仅设置固定测试密钥（与其它用例同值）。
     unsafe {
         std::env::set_var("JWT_SECRET", TEST_JWT_SECRET);
     }
-    let _guard = EnvGuard::set("REDIS_REQUIRED", Some("true"));
 
     let db = _database::connect_db_map()
         .await
-        .expect("GCS_TEST_DB=1: connect_db_map must succeed (use DB_HOST=127.0.0.1 REDIS_HOST=127.0.0.1 on Windows)");
-    let redis_client = db
-        .redis_conn
-        .as_ref()
-        .expect("GCS_TEST_DB=1: redis_conn must be present");
-    let mut redis_conn = redis_client
-        .connection()
+        .expect("GCS_TEST_DB=1: connect_db_map must succeed (use DB_HOST=127.0.0.1 on Windows)");
+    db.token_store
+        .ping()
         .await
-        .expect("connect to live Redis");
-    let pong: String = redis::cmd("PING")
-        .query_async(&mut redis_conn)
-        .await
-        .expect("live Redis PING");
-    assert_eq!(pong, "PONG");
+        .expect("live session store ping");
 
     let jti = uuid::Uuid::now_v7();
-    let key = format!("jwt:access:0:{jti}");
     let token = generate_token(
         chrono::Utc::now(),
         0,
@@ -430,51 +430,43 @@ async fn oauth_parse_token_live_redis_required_db() {
     .await
     .expect("generate access token");
 
-    // 1) 键不存在 → Token revoked
+    // 1) 条目不存在 → Token revoked
     let err = oauth_parse_token(&db, token.clone())
         .await
-        .expect_err("absent Redis session key must be rejected as revoked");
+        .expect_err("absent session entry must be rejected as revoked");
     assert!(
         err.to_string().contains("Token revoked"),
         "unexpected error: {err:#}"
     );
 
-    // 2) 写入会话键 → 命中缓存，放行
-    let _: () = redis_conn
-        .set_ex(&key, r#"{"anon":true}"#, 60)
-        .await
-        .expect("seed Redis session key");
+    // 2) 写入会话 → 命中缓存，放行
+    assert!(
+        db.token_store
+            .put_access(
+                0,
+                jti,
+                &serde_json::json!({"anon": true}),
+                std::time::Duration::from_secs(60)
+            )
+            .await
+            .expect("seed session entry"),
+    );
     let (vo, claims) = oauth_parse_token(&db, token.clone())
         .await
-        .expect("present Redis session key must succeed under REDIS_REQUIRED=true");
+        .expect("present session entry must parse");
     assert_eq!(vo.id, 0);
     assert_eq!(claims.jti, jti);
 
-    // 3) 删除会话键 → 立即吊销
-    let _: usize = redis_conn
-        .del(&key)
+    // 3) 删除会话 → 立即吊销
+    db.token_store
+        .delete_access(0, jti)
         .await
-        .expect("delete Redis session key");
-    let err = oauth_parse_token(&db, token.clone())
+        .expect("delete session entry");
+    let err = oauth_parse_token(&db, token)
         .await
-        .expect_err("deleted Redis session key must be rejected as revoked");
+        .expect_err("deleted session entry must be rejected as revoked");
     assert!(
         err.to_string().contains("Token revoked"),
-        "unexpected error: {err:#}"
-    );
-
-    // 4) 去掉 redis_conn（模拟启动期 Redis 不可用）→ REDIS_REQUIRED=true 下 fail-closed
-    let no_redis_db = _database::DatabaseConnectionMap {
-        pg_conn: db.pg_conn.clone(),
-        redis_conn: None,
-        minio_conn: None,
-    };
-    let err = oauth_parse_token(&no_redis_db, token)
-        .await
-        .expect_err("redis_conn=None with REDIS_REQUIRED=true must fail closed");
-    assert!(
-        err.to_string()
-            .contains("Redis unavailable (REDIS_REQUIRED=true)"),
         "unexpected error: {err:#}"
     );
 }

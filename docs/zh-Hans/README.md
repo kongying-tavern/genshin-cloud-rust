@@ -8,7 +8,7 @@
 （[`genshin-map-cloud`](https://github.com/kongying-tavern/genshin-map-cloud)）
 保持功能同步，同时在性能、部署体验与类型安全上有所改进。
 
-技术栈基于 `axum` + `sea-orm` + `PostgreSQL` + `redis` + `minio`，工作区划分为
+技术栈基于 `axum` + `sea-orm` + `PostgreSQL`（含 `kirino` 令牌会话）+ `minio`，工作区划分为
 `utils / database / functions / router` 四个包，逐层从底向上依赖。鉴权由
 `jsonwebtoken` + `bcrypt` 提供，运行时为 `tokio`，日志走 `tracing`。
 

@@ -348,7 +348,7 @@ pub async fn do_info_public(
 ) -> Result<CommonResponse<serde_json::Value>> {
     // 公开端点限流：每 IP 每分钟最多 30 次查询（邀请码探测/爆破面，
     // 每次请求都打一次 DB 等值查询）
-    super::rate_limit::enforce_ip_rate_limit(db, "invite_info", ip, 30, 60).await?;
+    super::rate_limit::enforce_ip_rate_limit("invite_info", ip.ip(), 30, 60).await?;
     let (code, username) = check_invitation_args(code, username)?;
     find_invitation_for(&db.pg_conn, &code, &username).await
 }
@@ -389,7 +389,7 @@ pub async fn do_consume(
 ) -> Result<CommonResponse<serde_json::Value>> {
     // 公开端点限流：每 IP 每分钟最多 30 次消费尝试（邀请码猜测面；每次
     // 请求含事务 + bcrypt cost-12，先于任何 DB 工作拒绝滥用）
-    super::rate_limit::enforce_ip_rate_limit(db, "invite_consume", ip, 30, 60).await?;
+    super::rate_limit::enforce_ip_rate_limit("invite_consume", ip.ip(), 30, 60).await?;
     // Java consumeInvitation 校验顺序：先用户名空白 →「用户名不能为空」，
     // 再邀请码空白 →「邀请码不能为空」，再签名格式 →「错误的邀请码，请重试」
     // （`validateInviteCode`，先于查库），最后按 (code, username) 命中邀请记录。

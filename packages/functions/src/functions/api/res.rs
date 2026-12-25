@@ -153,6 +153,8 @@ fn magic_matches_content_type(content_type: &str, bytes: &[u8]) -> bool {
 /// - 其余（网络 / 凭据）→ 显式业务错误。Java 会静默吞掉继续往下走
 ///   （get 返回未命中、upload 直接覆盖写），Rust 选择停在探测一步并
 ///   报错——这是刻意偏离，避免瞬时故障演变成重复上传/静默覆盖。
+///
+/// 分类走结构化判定（[`classify_s3_error`]），不依赖错误文案的子串匹配。
 async fn stat_build_send(
     stat: minio::s3::builders::StatObjectBldr,
     bucket_missing: &str,
@@ -166,22 +168,90 @@ async fn stat_build_send(
 
     match tokio::time::timeout(MINIO_CALL_TIMEOUT, stat.build().send()).await {
         Ok(Ok(_)) => Ok(true),
-        Ok(Err(e)) => {
-            let msg = format!("{e}").to_lowercase();
-            if msg.contains("nosuchkey") || msg.contains("not found") || msg.contains("404") {
-                Ok(false)
-            } else if msg.contains("nosuchbucket") || msg.contains("bucket does not exist") {
-                Err(DomainError::Business(bucket_missing.into()).into())
-            } else {
+        Ok(Err(e)) => match classify_s3_error(&e) {
+            // 只有「不存在」算未命中；HEAD 上的 412 不是未命中，按失败上抛，
+            // 由随后的条件写（If-None-Match）给出准确文案。
+            S3ErrorKind::NotFound => Ok(false),
+            S3ErrorKind::BucketMissing => Err(DomainError::Business(bucket_missing.into()).into()),
+            S3ErrorKind::PreconditionFailed | S3ErrorKind::Other => {
                 tracing::error!("res stat failed: {e}");
                 Err(DomainError::Business("读取文件失败".into()).into())
-            }
+            },
         },
         Err(_) => {
             tracing::error!("res stat timed out after {}s", MINIO_CALL_TIMEOUT.as_secs());
             Err(DomainError::Business("读取文件失败".into()).into())
         },
     }
+}
+
+/// 对 minio crate 请求错误的结构化分类。
+///
+/// - `S3Server::S3Error(resp)`：服务端返回了 S3 XML 错误体，看解析出的 code；
+/// - `S3Server::InvalidServerResponse{http_status_code,..}`：非 XML / 缺 Content-Type 的
+///   错误响应，crate 只保留了状态码；
+/// - `S3Server::HttpError(status, ..)`：带状态码的 HTTP 错误；
+/// - `Network::ServerError(status)`：无 body 响应按状态码推断的分类；
+/// - 其余一律 `Other`。
+fn classify_s3_error(err: &minio::s3::error::Error) -> S3ErrorKind {
+    use minio::s3::error::{Error, NetworkError, S3ServerError};
+    match err {
+        Error::S3Server(S3ServerError::S3Error(resp)) => classify_minio_error(resp),
+        Error::S3Server(S3ServerError::InvalidServerResponse {
+            http_status_code, ..
+        }) => classify_status(*http_status_code),
+        Error::S3Server(S3ServerError::HttpError(status, _)) => classify_status(*status),
+        Error::Network(NetworkError::ServerError(status)) => classify_status(*status),
+        _ => S3ErrorKind::Other,
+    }
+}
+
+/// 从服务端 XML 错误体（[`MinioErrorResponse`]）分类。minio crate 0.4.0 的
+/// `MinioErrorCode` 未收录 `PreconditionFailed` / `NotFound`，RustFS / MinIO 的
+/// 412 响应解析为 `OtherError("preconditionfailed")`——未知 code 按**整串**
+/// 等值识别（crate 解析时已转小写），不再对文案做子串匹配。
+fn classify_minio_error(resp: &minio::s3::minio_error_response::MinioErrorResponse) -> S3ErrorKind {
+    use minio::s3::minio_error_response::MinioErrorCode;
+    match resp.code() {
+        MinioErrorCode::NoSuchKey | MinioErrorCode::ResourceNotFound => S3ErrorKind::NotFound,
+        MinioErrorCode::NoSuchBucket => S3ErrorKind::BucketMissing,
+        MinioErrorCode::OtherError(code) => {
+            if code.eq_ignore_ascii_case("preconditionfailed") {
+                S3ErrorKind::PreconditionFailed
+            } else if code.eq_ignore_ascii_case("nosuchkey")
+                || code.eq_ignore_ascii_case("notfound")
+            {
+                S3ErrorKind::NotFound
+            } else if code.eq_ignore_ascii_case("nosuchbucket") {
+                S3ErrorKind::BucketMissing
+            } else {
+                S3ErrorKind::Other
+            }
+        },
+        _ => S3ErrorKind::Other,
+    }
+}
+
+/// 仅凭 HTTP 状态码分类（无 XML body 的响应，如 HEAD 404 / 裸 412）。
+fn classify_status(status: u16) -> S3ErrorKind {
+    match status {
+        404 => S3ErrorKind::NotFound,
+        412 => S3ErrorKind::PreconditionFailed,
+        _ => S3ErrorKind::Other,
+    }
+}
+
+/// S3 错误的语义分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum S3ErrorKind {
+    /// 对象不存在（key 404）。
+    NotFound,
+    /// 桶不存在。
+    BucketMissing,
+    /// 条件写失败（`If-None-Match: *` 撞上已存在对象）。
+    PreconditionFailed,
+    /// 其余（网络、凭据、未知）。
+    Other,
 }
 
 /// Store uploaded images in MinIO and return their public URLs.
@@ -282,12 +352,8 @@ pub async fn do_upload_image(
     match tokio::time::timeout(MINIO_CALL_TIMEOUT, put_fut).await {
         Ok(Ok(_)) => {},
         Ok(Err(e)) => {
-            let message = format!("{e}").to_lowercase();
-            if message.contains("precondition")
-                || message.contains("if-none-match")
-                || message.contains("already exists")
-                || message.contains("412")
-            {
+            // 412 也可能是服务端无 XML body 的裸响应，或 crate 未收录的 status 推断。
+            if matches!(classify_s3_error(&e), S3ErrorKind::PreconditionFailed) {
                 return Err(DomainError::Business("当前文件已存在，请更换文件路径".into()).into());
             }
             tracing::error!("res upload to MinIO failed for key '{key}': {e}");
@@ -309,6 +375,8 @@ pub async fn do_upload_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minio::s3::error::{Error, NetworkError, S3ServerError, ValidationErr};
+    use minio::s3::minio_error_response::{MinioErrorCode, MinioErrorResponse};
 
     /// Java `ResourceUploadVo`：固定含 `filePath` / `fileUrl` 两键，默认值均为 `""`。
     #[test]
@@ -350,5 +418,96 @@ mod tests {
                 "key {bad:?} must be rejected"
             );
         }
+    }
+
+    /// 构造一个带指定 S3 错误码的服务端错误（XML 错误体解析后的形态）。
+    fn s3_err(code: MinioErrorCode) -> Error {
+        let resp = MinioErrorResponse::new(
+            reqwest::header::HeaderMap::new(),
+            code,
+            None,
+            String::new(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        );
+        Error::S3Server(S3ServerError::S3Error(Box::new(resp)))
+    }
+
+    /// 状态码 / 服务端 code 的分类矩阵：NoSuchKey→NotFound，NoSuchBucket→BucketMissing，
+    /// PreconditionFailed（crate 0.4.0 解析为 OtherError("preconditionfailed")）→ 条件写失败。
+    #[test]
+    fn classify_s3_error_maps_structured_codes() {
+        assert_eq!(classify_status(404), S3ErrorKind::NotFound);
+        assert_eq!(classify_status(412), S3ErrorKind::PreconditionFailed);
+        assert_eq!(classify_status(500), S3ErrorKind::Other);
+        assert_eq!(
+            classify_s3_error(&s3_err(MinioErrorCode::NoSuchKey)),
+            S3ErrorKind::NotFound
+        );
+        assert_eq!(
+            classify_s3_error(&s3_err(MinioErrorCode::NoSuchBucket)),
+            S3ErrorKind::BucketMissing
+        );
+        assert_eq!(
+            classify_s3_error(&s3_err(MinioErrorCode::OtherError(
+                "preconditionfailed".into()
+            ))),
+            S3ErrorKind::PreconditionFailed
+        );
+        assert_eq!(
+            classify_s3_error(&s3_err(MinioErrorCode::AccessDenied)),
+            S3ErrorKind::Other
+        );
+        // crate 未收录的 NotFound（部分 S3 实现的 404 code）与 ResourceNotFound
+        // 都按「不存在」处理，与旧文案匹配的语义一致。
+        assert_eq!(
+            classify_s3_error(&s3_err(MinioErrorCode::OtherError("notfound".into()))),
+            S3ErrorKind::NotFound
+        );
+        assert_eq!(
+            classify_s3_error(&s3_err(MinioErrorCode::ResourceNotFound)),
+            S3ErrorKind::NotFound
+        );
+        // 对象键含 "404" 的 AccessDenied：旧子串匹配会把 Display 里的键名当成
+        // 状态码误判为不存在；结构化判定不受影响。
+        let mut resp = MinioErrorResponse::new(
+            reqwest::header::HeaderMap::new(),
+            MinioErrorCode::AccessDenied,
+            None,
+            String::new(),
+            String::new(),
+            String::new(),
+            Some(minio::s3::types::BucketName::new("images").expect("bucket")),
+            Some(minio::s3::types::ObjectKey::new("2025-09-09/a404b.png").expect("key")),
+        );
+        resp.set_message("Access Denied".into());
+        let err = Error::S3Server(S3ServerError::S3Error(Box::new(resp)));
+        assert!(
+            err.to_string().contains("404"),
+            "fixture must contain the trap substring"
+        );
+        assert_eq!(classify_s3_error(&err), S3ErrorKind::Other);
+    }
+
+    /// 非 XML 响应与网络层状态码也要被正确分类（crate 对无 body 的响应会走
+    /// InvalidServerResponse / Network::ServerError，而不是 S3Error）。
+    #[test]
+    fn classify_s3_error_falls_back_to_http_status() {
+        let invalid = Error::S3Server(S3ServerError::InvalidServerResponse {
+            message: "expected application/xml".into(),
+            http_status_code: 412,
+            content_type: "text/plain".into(),
+        });
+        assert_eq!(classify_s3_error(&invalid), S3ErrorKind::PreconditionFailed);
+        let http = Error::S3Server(S3ServerError::HttpError(404, "not found".into()));
+        assert_eq!(classify_s3_error(&http), S3ErrorKind::NotFound);
+        let net = Error::Network(NetworkError::ServerError(412));
+        assert_eq!(classify_s3_error(&net), S3ErrorKind::PreconditionFailed);
+        let net500 = Error::Network(NetworkError::ServerError(500));
+        assert_eq!(classify_s3_error(&net500), S3ErrorKind::Other);
+        let validation = Error::Validation(ValidationErr::MissingBucketName);
+        assert_eq!(classify_s3_error(&validation), S3ErrorKind::Other);
     }
 }

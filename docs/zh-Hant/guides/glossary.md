@@ -81,7 +81,7 @@
 | 二進制歸檔對象 | `BinaryMd5Vo { md5, time }` | 歸檔清單的單條目，`md5` 是壓縮字節指紋，`time` 是生成時間 |
 | 冷啓動 | cold start | 客戶端首次加載，需下載全部點位 / 物品數據 |
 | 增量同步 | incremental sync | 客戶端比對 MD5 列表，僅獲取變更的數據頁 |
-| Caffeine 緩存 | （Java 側 `neverRefreshCacheManager`） | Java 用 Caffeine 做永不過期的進程內緩存；Rust 側以 moka 進程內緩存 + Redis 二級緩存對應實現 |
+| Caffeine 緩存 | （Java 側 `neverRefreshCacheManager`） | Java 用 Caffeine 做永不過期的進程內緩存；Rust 側以 moka 進程內頁緩存 + 結果緩存（epoch 版本化失效）對應實現 |
 | Java 參考實現 | `genshin-map-cloud` | 本 Rust 項目的對照源，功能需與之對齊，見 [Java 同步路線圖](./sync-with-java-roadmap.md) |
 | 四包分層 | `utils / database / functions / router` | 工作區自底向上分層，詳見 [架構概覽](./architecture.md#四包分層) |
 

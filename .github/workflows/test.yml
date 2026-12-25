@@ -59,14 +59,13 @@ jobs:
       - name: Run integration tests
         run: cargo test --workspace --tests --no-fail-fast
 
-  # DB-backed integration tests. Provisions Postgres + Redis services and runs
-  # the twelve binaries listed below (user_db, api_db, redis_cache_db,
-  # write_integrity_db, write_validation, oauth_client_db, system_contract_db,
-  # tag_domain, score_parity_test, marker_create_validation, login_policy_db,
-  # migration_chain_test)
-  # with GCS_TEST_DB=1
-  # and GCS_TEST_REDIS=1 (both fail closed:
-  # Postgres or Redis connection failures panic instead of silently skipping).
+  # DB-backed integration tests. Provisions the Postgres service and runs the
+  # twelve binaries listed below (user_db, api_db, write_integrity_db,
+  # write_validation, oauth_client_db, system_contract_db, tag_domain,
+  # score_parity_test, marker_create_validation, login_policy_db,
+  # migration_chain_test, session_store_db) with GCS_TEST_DB=1 (fail closed:
+  # a Postgres connection failure panics instead of silently skipping). The
+  # backend needs no Redis: token sessions live in Postgres (SESSION_STORE=pg).
   # `res_db` is intentionally excluded here because this job provisions no
   # MinIO service and `res_db` fails closed when MinIO is missing under
   # GCS_TEST_DB=1; run `res_db` locally against the full compose stack with
@@ -92,23 +91,8 @@ jobs:
           --health-timeout 3s
           --health-retries 10
 
-      # redis_cache_db and api_db's OAuth session assertions need a reachable
-      # Redis (enforced by GCS_TEST_REDIS: "1" below; the backend wires
-      # redis_conn via REDIS_HOST/REDIS_PORT). Healthcheck mirrors the redis
-      # service in tests/docker/docker-compose.e2e.yml.
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
-
     env:
       GCS_TEST_DB: "1"
-      GCS_TEST_REDIS: "1"
       # 专用测试 schema（round-10 N-07）：`*_db` 测试会 DROP/CREATE 表，而默认
       # 回退的 `genshin_map` 正是线上共享 schema 的名字。门禁要求 schema 以
       # `gcs_test` / `migchain` 开头，这里显式声明，避免「CI 配错库名就删真实表」。
@@ -116,12 +100,10 @@ jobs:
       DB_USERNAME: genshin_map
       DB_PASSWORD: genshin_map
       DB_DATABASE: genshin_map
-      # Loopback-reachable via the service port mappings above; same values
-      # as docker-compose.e2e.yml and the backend's defaults, spelled out
-      # here so the Postgres and Redis wiring is visible.
+      # Loopback-reachable via the service port mapping above; same value as
+      # docker-compose.e2e.yml and the backend's default, spelled out here so
+      # the Postgres wiring is visible.
       DB_HOST: 127.0.0.1
-      REDIS_HOST: 127.0.0.1
-      REDIS_PORT: "6379"
 
     steps:
       - name: Checkout code
@@ -145,10 +127,10 @@ jobs:
         # migration_chain runs the whole `Migrator` chain (up → idempotent up →
         # down) in a throwaway schema and asserts the result against the same
         # drift check `init_db --check` runs (round-8 P3-10).
-        run: cargo test -p genshin-cloud-tests --test user_db --test api_db --test redis_cache_db --test write_integrity_db --test write_validation --test oauth_client_db --test system_contract_db --test tag_domain --test score_parity_test --test marker_create_validation --test login_policy_db --test migration_chain_test --no-fail-fast
+        run: cargo test -p genshin-cloud-tests --test user_db --test api_db --test write_integrity_db --test write_validation --test oauth_client_db --test system_contract_db --test tag_domain --test score_parity_test --test marker_create_validation --test login_policy_db --test migration_chain_test --test session_store_db --no-fail-fast
 
-  # Live-API python regression (tests/python): provisions Postgres + Redis +
-  # MinIO-free, runs the migrations, seeds the regress_* accounts over HTTP (the
+  # Live-API python regression (tests/python): provisions Postgres only
+  # (MinIO-free; the backend needs no Redis), runs the migrations, seeds the regress_* accounts over HTTP (the
   # invitation flow), then drives the compiled server with the full suite.
   # res-upload assertions self-skip without MinIO (covered by the local compose
   # stack / tests/docker); test_e_docs is excluded because its multi-page
@@ -173,23 +155,11 @@ jobs:
           --health-timeout 3s
           --health-retries 10
 
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
-
     env:
       DB_HOST: 127.0.0.1
       DB_USERNAME: genshin_map
       DB_PASSWORD: genshin_map
       DB_DATABASE: genshin_map
-      REDIS_HOST: 127.0.0.1
-      REDIS_PORT: "6379"
       JWT_SECRET: ci-e2e-throwaway-secret-not-a-real-credential-0123456789
       PORT: "8101"
       # CI 一次性容器内的回归口令（明显假值，敏感信息红线 §8 允许）。

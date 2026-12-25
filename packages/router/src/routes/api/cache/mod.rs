@@ -19,10 +19,7 @@ pub async fn router() -> Result<Router<crate::routes::SharedDb>> {
         .route("/icon", delete(icon::delete_icon_cache))
         .route("/area", delete(area::delete_area_cache))
         .route("/item", delete(item::delete_item_cache))
-        .route(
-            "/commonItem",
-            delete(common_item::delete_common_item_cache),
-        )
+        .route("/commonItem", delete(common_item::delete_common_item_cache))
         .route(
             "/common_item",
             delete(common_item::delete_common_item_cache),

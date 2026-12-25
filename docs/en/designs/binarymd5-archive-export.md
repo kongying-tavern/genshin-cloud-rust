@@ -187,16 +187,18 @@ levels, both implemented in `binary_doc.rs`:
 `marker:0:123`, `link:graph`). The cached `time` stays stable while an entry
 is alive, so the timestamps in the md5 list do not churn between requests.
 
-- **Redis second-level cache.** A result-level cache under `binmd5:result:*`
+- **Result-level cache.** A second `moka` cache holds the computed page set per
 
-shares the computed page sets across replicas, so a warm replica serves the
-pages without re-scanning the database. Invalidation bumps a versioned epoch
-(`binmd5:epoch`), which makes every replica drop its stale copy at once; old
-keys simply age out of the TTL window.
+domain key so `list_page_bin_md5` hits without re-scanning the database.
+Invalidation bumps a process-local epoch counter that is part of every cache
+key (`binary_doc::cache_epoch`), which makes every stale copy unreachable at
+once; old entries simply age out of the TTL window. The cache is
+process-local (the backend needs no Redis): a multi-replica deployment keeps
+one cache per replica.
 
 Invalidation is wired to the admin surface: `POST /api/app/trigger/update` and
 the `DELETE /api/cache/{icon,item,marker,marker_link}` endpoints flush every
-cached page (in-process + Redis across replicas) and broadcast a purge event
+cached page and broadcast a purge event
 over the WebSocket layer. The remaining `/api/cache/*` sub-routes are honest
 no-ops until their domains grow a cache layer.
 
@@ -216,7 +218,7 @@ Rust.
 
 - **Rust today** computes each page lazily on the first request of a TTL
 
-window and serves it from moka (and Redis) afterwards, instead of Java's
+window and serves it from moka afterwards, instead of Java's
 write-time precomputation. That trade keeps cold paths correct — the bytes
 are deterministic, so the MD5s always match — while bounding staleness by
 the TTL and the explicit flush endpoints.

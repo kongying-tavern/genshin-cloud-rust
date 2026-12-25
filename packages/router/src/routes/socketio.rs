@@ -41,7 +41,7 @@
 //!   连接就能让进程无法 accept 任何新连接（实测 /health 连续 10s 无响应）。
 //!   因此由本层在分流到 socketioxide **之前**执行 [`gate_upgrade`]：
 //!   先按 IP 限升级速率（[`upgrade_rate_limit`]，默认 120 次/分钟，复用
-//!   `enforce_ip_rate_limit` 的 Redis 计数 + 进程内兜底），再跑同一份
+//!   `enforce_ip_rate_limit` 的进程内计数），再跑同一份
 //!   `ws_handshake_key`；失败返回与裸端点相同的裸状态码（401/403/429），
 //!   不升级、不占 fd。命名空间回调里的鉴权保留作纵深防御（`handle_connect`
 //!   的入参是同一请求，结果必然一致）；
@@ -328,8 +328,7 @@ async fn gate_upgrade(
     db: &DatabaseConnectionMap,
     req: Request<Body>,
 ) -> Result<Request<Body>, StatusCode> {
-    // 速率上限读环境变量（默认 120 次/分钟/IP）；限流器自带 Redis 计数与
-    // 进程内兜底，Redis 抖动不会让全站 WS 拒绝服务。
+    // 速率上限读环境变量（默认 120 次/分钟/IP）；限流器为进程内计数。
     let limit = upgrade_rate_limit(
         std::env::var("WS_UPGRADE_RATE_LIMIT_PER_MINUTE")
             .ok()
@@ -346,7 +345,7 @@ async fn gate_upgrade(
         .await
         .unwrap_or(ExtractIP(None));
     if let Some(ip) = proxy_ip.or(native_ip)
-        && enforce_ip_rate_limit(db, "ws_upgrade", ip, limit, 60)
+        && enforce_ip_rate_limit("ws_upgrade", ip.ip(), limit, 60)
             .await
             .is_err()
     {

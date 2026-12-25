@@ -105,8 +105,8 @@ fn business_message(err: anyhow::Error) -> String {
 fn mock_map() -> DatabaseConnectionMap {
     DatabaseConnectionMap {
         pg_conn: sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).into_connection(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     }
 }
 
@@ -1299,8 +1299,8 @@ async fn area_marker_link_write_paths_against_db() {
 
     let map = DatabaseConnectionMap {
         pg_conn: db.clone(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     };
     let admin = stub_auth(user_id, SystemUserRole::Admin);
 
@@ -1938,8 +1938,8 @@ async fn marker_list_by_id_filters_deleted_and_hidden_item_area() {
     .last_insert_id;
     let map = DatabaseConnectionMap {
         pg_conn: db.clone(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     };
     let admin = stub_auth(user_id, SystemUserRole::Admin);
     let visitor = stub_auth(user_id, SystemUserRole::Visitor);
@@ -2078,8 +2078,8 @@ async fn icon_delete_guard_against_db() {
     .last_insert_id;
     let map = DatabaseConnectionMap {
         pg_conn: db.clone(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     };
     let admin = stub_auth(user_id, SystemUserRole::Admin);
 
@@ -2301,8 +2301,8 @@ async fn create_paths_roll_back_when_a_later_step_fails() {
     .last_insert_id;
     let map = DatabaseConnectionMap {
         pg_conn: db.clone(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     };
     let admin = stub_auth(user_id, SystemUserRole::Admin);
     let area_id = add_area(
@@ -2439,8 +2439,8 @@ async fn icon_write_paths_against_db() {
     .last_insert_id;
     let map = DatabaseConnectionMap {
         pg_conn: db.clone(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     };
     let admin = stub_auth(user_id, SystemUserRole::Admin);
 
@@ -2731,8 +2731,8 @@ async fn icon_type_write_paths_against_db() {
     let updater_id = seed_u("updater").await;
     let map = DatabaseConnectionMap {
         pg_conn: db.clone(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     };
     let creator = stub_auth(creator_id, SystemUserRole::Admin);
     let updater = stub_auth(updater_id, SystemUserRole::Admin);
@@ -2922,8 +2922,8 @@ async fn item_type_write_paths_against_db() {
     .last_insert_id;
     let map = DatabaseConnectionMap {
         pg_conn: db.clone(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     };
     let admin = stub_auth(user_id, SystemUserRole::Admin);
 
@@ -3154,8 +3154,8 @@ async fn item_update_write_paths_against_db() {
     .last_insert_id;
     let map = DatabaseConnectionMap {
         pg_conn: db.clone(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     };
     let admin = stub_auth(user_id, SystemUserRole::Admin);
 
@@ -3484,8 +3484,8 @@ async fn item_common_delete_write_path_against_db() {
     .last_insert_id;
     let map = DatabaseConnectionMap {
         pg_conn: db.clone(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     };
     let admin = stub_auth(user_id, SystemUserRole::Admin);
 

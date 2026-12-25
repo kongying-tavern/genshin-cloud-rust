@@ -54,8 +54,8 @@ fn user_row(
 fn handler_db() -> _router::routes::SharedDb {
     Arc::new(_database::DatabaseConnectionMap {
         pg_conn: sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).into_connection(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     })
 }
 
@@ -211,8 +211,8 @@ async fn manager_user_and_visitor_cannot_reach_admin_only_routes() {
         sea_orm::MockDatabase::new(sea_orm::DbBackend::Postgres).append_query_results(queue);
     let _ = _database::DB_CONN.set(Arc::new(_database::DatabaseConnectionMap {
         pg_conn: database.into_connection(),
-        redis_conn: None,
         minio_conn: None,
+        token_store: _database::unconfigured_token_store(),
     }));
 
     for (method, uri, body) in admin_routes {

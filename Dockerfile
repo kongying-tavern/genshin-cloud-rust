@@ -2,9 +2,15 @@
 
 # Genshin Map Cloud — Rust backend image.
 #
-# Multi-stage: a `rust:1` builder compiles the `_router` binary with LTO, then a
-# `debian:bookworm-slim` runtime ships only the binary + ca-certificates + tini.
-# BuildKit cache mounts (registry + target) keep rebuilds fast.
+# Multi-stage: a `rust:1` builder compiles the `_router` and `_migration`
+# binaries with LTO, then a `debian:bookworm-slim` runtime ships only those two
+# binaries + ca-certificates + tini. BuildKit cache mounts (registry + target)
+# keep rebuilds fast.
+#
+# `_migration` rides along so deployments can run schema migrations from the
+# image itself (no toolchain on the target host):
+#   docker compose run --rm --entrypoint /usr/local/bin/_migration gcs-backend status
+# Its default subcommand is the read-only `status`; pass `up` to apply.
 
 # ── Builder ──────────────────────────────────────────────────────────────────
 FROM rust:1-bookworm AS builder
@@ -55,8 +61,9 @@ COPY tests/                        tests/
 COPY scripts/indexes_dev.sql       scripts/indexes_dev.sql
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/app/target,sharing=locked \
-    cargo build --release --package _router \
- && cp target/release/_router /usr/local/bin/_router
+    cargo build --release --package _router --package _migration \
+ && cp target/release/_router /usr/local/bin/_router \
+ && cp target/release/_migration /usr/local/bin/_migration
 
 # ── Runtime ──────────────────────────────────────────────────────────────────
 FROM debian:bookworm-slim AS runtime
@@ -77,13 +84,18 @@ USER app
 
 WORKDIR /app
 COPY --from=builder /usr/local/bin/_router /usr/local/bin/_router
+COPY --from=builder /usr/local/bin/_migration /usr/local/bin/_migration
 
 # The router listens on port 80 by default (see packages/router/src/main.rs);
-# override with the PORT env var if needed.
+# override with the PORT env var if needed. The runtime user is unprivileged
+# (uid 10001), so binding 80 relies on the runtime's
+# net.ipv4.ip_unprivileged_port_start=0 (Docker's default; podman/rootless does
+# not set it) — deployments that may run outside Docker set PORT to an
+# unprivileged port such as 8080 (deploy/docker-compose.yml does).
 ENV RUST_LOG=info
 EXPOSE 80
 
-# Pure-compute probe: JWKS needs no DB/Redis, so it isolates "process alive".
+# Pure-compute probe: JWKS needs no DB, so it isolates "process alive".
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD wget -q --spider "http://127.0.0.1:${PORT:-80}/.well-known/jwks.json" || exit 1
 
 ENTRYPOINT ["/usr/bin/tini", "--", "_router"]

@@ -43,7 +43,12 @@ allow = [
     "bzip2-1.0.6",        # libbz2-rs-sys (via bzip2)
     "NCSA",               # libfuzzer-sys (via image/ravif)
     "CDLA-Permissive-2.0", # webpki-roots / webpki-root-certs (via sqlx, reqwest)
-    "BSL-1.0",            # xxhash-rust (via redis)
+    # Synthetic Source License 1.0: the org's own license (celestia-island),
+    # carried by kirino / lacrymira — the PostgreSQL session store behind
+    # SESSION_STORE=pg. The crates ship only a license-file, so cargo-deny
+    # cannot detect the expression and each one is clarified below.
+    # `LicenseRef-` is SPDX's form for a licence outside its catalogue.
+    "LicenseRef-SySL-1.0",
 ]
 confidence-threshold = 0.8
 
@@ -51,6 +56,31 @@ confidence-threshold = 0.8
 name = "ring"
 expression = "MIT AND ISC AND OpenSSL"
 license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
+
+[[licenses.clarify]]
+name = "kirino"
+expression = "LicenseRef-SySL-1.0"
+license-files = [{ path = "LICENSE", hash = 0x629cea03 }]
+
+[[licenses.clarify]]
+name = "kirino-macro"
+expression = "LicenseRef-SySL-1.0"
+license-files = [{ path = "LICENSE", hash = 0x629cea03 }]
+
+[[licenses.clarify]]
+name = "lacrymira"
+expression = "LicenseRef-SySL-1.0"
+license-files = [{ path = "LICENSE", hash = 0x4313eae3 }]
+
+[[licenses.clarify]]
+name = "lacrymira-macros"
+expression = "LicenseRef-SySL-1.0"
+license-files = [{ path = "LICENSE", hash = 0x4313eae3 }]
+
+[[licenses.clarify]]
+name = "lacrymira-pg"
+expression = "LicenseRef-SySL-1.0"
+license-files = [{ path = "LICENSE", hash = 0x4313eae3 }]
 
 [bans]
 multiple-versions = "warn"

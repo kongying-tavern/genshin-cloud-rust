@@ -1,11 +1,15 @@
 # 空荧酒馆后端线上部署编排（试部署用）
 #
 # 用法：
-#   cp .env.example .env        # 按需修改（DB/REDIS/MINIO/JWT_SECRET）
+#   cp .env.example .env        # 按需修改（DB/MINIO/JWT_SECRET）
 #   ./deploy.sh
 #
 # 镜像：ghcr.io/kongying-tavern/genshin-cloud-rust（master push 自动构建 latest + sha-*）
 # 回滚指定版本：IMAGE_TAG=sha-abc123 docker compose up -d
+#
+# 不需要 Redis：令牌会话存在 PostgreSQL（SESSION_STORE=pg，限流与档案缓存只有
+# 进程内实现）。该变量需要 2026-12-25 之后官方仓 master 构建的镜像；更早的镜像
+# 忽略它并按 Redis 实现运行。
 
 services:
   gcs-backend:
@@ -15,13 +19,13 @@ services:
     env_file:
       - .env
     environment:
-      # 容器内监听 80（main.rs 默认 PORT=80）；宿主机端口由 .env 的 HOST_PORT 控制
-      PORT: "80"
-      # 默认走 compose 内网（服务名 gcs-redis）；在 .env 中设置 REDIS_HOST / REDIS_PORT 可覆盖为外部 Redis
-      REDIS_HOST: "${REDIS_HOST:-gcs-redis}"
-      REDIS_PORT: "${REDIS_PORT:-6379}"
+      # 容器内监听非特权端口 8080：镜像以非 root（uid 10001）运行，绑 80 依赖
+      # Docker 默认注入的 net.ipv4.ip_unprivileged_port_start=0，podman / rootless
+      # 运行时没有这个默认值会 EACCED（bind: Permission denied）。宿主机端口仍由
+      # .env 的 HOST_PORT 控制。
+      PORT: "8080"
     ports:
-      - "${HOST_PORT:-8101}:80"
+      - "${HOST_PORT:-8101}:8080"
     # 文件描述符上限（round-8 P2-01）：容器默认 soft limit 只有 1024，每条
     # WebSocket 连接（Socket.IO / 裸 WS）与每个入站请求都占一个 fd，全局连接
     # 上限 2048 在默认值下根本到不了。调到 65536 让连接上限与 nofile 解耦。
@@ -29,10 +33,10 @@ services:
       nofile:
         soft: 65536
         hard: 65536
-    # 容器加固（round-9 P3）：服务只需要「监听端口 + 调外部 PG/Redis/MinIO」。
+    # 容器加固（round-9 P3）：服务只需要「监听端口 + 调外部 PG/MinIO」。
     # 只读根文件系统挡住落盘型攻击（日志目录与 /tmp 走 tmpfs）；丢弃全部
-    # capability（bind 80 由镜像的 CAP_NET_BIND_SERVICE 或非 root 用户满足，
-    # 需要 root 的能力一概不给）；禁止提权。
+    # capability（容器内监听 8080，非 root 无需任何 capability；需要 root 的
+    # 能力一概不给）；禁止提权。
     read_only: true
     tmpfs:
       - /tmp:size=64m
@@ -40,11 +44,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    depends_on:
-        gcs-redis:
-            condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/.well-known/jwks.json"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/.well-known/jwks.json"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -57,33 +58,3 @@ services:
       options:
         max-size: "20m"
         max-file: "5"
-
-  # 会话/限流 Redis（后端 Redis 不可用时会降级，但线上应保持可用）
-  gcs-redis:
-    image: redis:7-alpine
-    container_name: gcs-redis
-    restart: unless-stopped
-    # noeviction: 会话键（jwt:access/refresh）绝不能被缓存压力驱逐；binmd5
-    # 结果缓存另在应用侧限制单值体积（>2MiB 不写 Redis）。内存满时写失败由
-    # REDIS_REQUIRED=true 的 fail-closed 路径显式暴露，而不是静默踢人下线。
-    command: ["redis-server", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
-    # 容器加固（round-9 P3）：Redis 不需要任何 capability，也不需要写根文件系统
-    # （数据在具名卷里）。
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    # 仅供本机运维检查，不暴露公网
-    ports:
-      - "127.0.0.1:16379:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-    volumes:
-      - gcs-redis-data:/data
-
-volumes:
-  gcs-redis-data:
