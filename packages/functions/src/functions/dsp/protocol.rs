@@ -34,8 +34,12 @@ pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 /// 「now - tolerance > exp」恒为假——这份 DSP 凭证实际上永不过期，而且是静默通过。
 pub const MAX_PLAUSIBLE_EPOCH_SECONDS: i64 = 100_000_000_000;
 
-/// payload 原文的长度上限（Java `DspPayload.MAX_LENGTH`）：规范形态最长 37 字节
-/// （`uid=` 4 + 16 位 + `&exp=` 5 + 12 位），64 只是解析前的粗筛。
+/// ver 的可信上限（**不含**），10^10 次吊销在可预见的未来都到不了；10 位数字也
+/// 限定了正则的位数上限。
+pub const MAX_PAYLOAD_VERSION: u64 = 10_000_000_000;
+
+/// payload 原文的长度上限（Java `DspPayload.MAX_LENGTH`）：规范形态最长 52 字节
+/// （`uid=` 4 + 16 位 + `&exp=` 5 + 12 位 + `&ver=` 5 + 10 位），64 只是解析前的粗筛。
 const PAYLOAD_MAX_LENGTH: usize = 64;
 
 /// 追踪标签的域分隔前缀（不与任何一段签名撞上）与长度（前 8 字节 = 16 位 hex）。
@@ -48,7 +52,7 @@ type HmacSha256 = Hmac<Sha256>;
 /// 本就只匹配文本首尾，这里显式用 `\A` / `\z` 锚定，`is_match` / `captures`
 /// 只可能匹配整串——`uid=1&exp=2\n`、` uid=…`、`…&exp=2&exp=3` 一律不匹配。
 static CANONICAL: Lazy<regex_lite::Regex> = Lazy::new(|| {
-    regex_lite::Regex::new(r"\Auid=([0-9]{1,16})&exp=([0-9]{1,12})\z")
+    regex_lite::Regex::new(r"\Auid=([0-9]{1,16})&exp=([0-9]{1,12})&ver=([0-9]{1,10})\z")
         .expect("DSP payload regex must compile")
 });
 
@@ -59,22 +63,30 @@ static CANONICAL: Lazy<regex_lite::Regex> = Lazy::new(|| {
 static HEX64: Lazy<regex_lite::Regex> =
     Lazy::new(|| regex_lite::Regex::new(r"\A[0-9a-f]{64}\z").expect("hex64 regex must compile"));
 
-/// SAP-Payload：`uid=<uid>&exp=<exp>`。
+/// SAP-Payload：`uid=<uid>&exp=<exp>&ver=<ver>`。
 ///
 /// payload 本身就是第一段待签串的内容，所以它只能有一个规范形态：字段顺序固定、
 /// 不多不少、无空白。解析用整串正则而不是「按 `&` 切开逐个取值」——宽松解析等于
 /// 把签名覆盖的范围交给攻击者决定。只约束形态、不做数值归一化：`uid=012345` 与
 /// `uid=12345` 数值相同、串不同，两者都能解析成功（签名覆盖整串原文）。
+///
+/// `ver` 是签发时主体的会话版本锚点（round-13：吊销通道）。校验段拿它与
+/// TokenStore 的当前锚点比对，旧版本的凭证（降权 / 踢人 / 改密前签发）即被拒
+/// ——没有它，解绑会话的动作管不住已经发出去的 CDN 凭证。Java 分支无此字段，
+/// 登记偏离。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DspPayload {
     uid: i64,
     expire_at: i64,
+    /// 签发时主体的会话版本锚点；吊销后签发的凭证带更大的值。
+    version: u64,
 }
 
 impl DspPayload {
-    /// 签发端构造：uid ∈ [1, 2^53-1]、exp ∈ [1, 10^11)。签发端自己就把值域收住，
-    /// 放出去的凭证若带一个边缘认不出的 uid，症状是「签发成功、边缘静默拒」。
-    pub fn of(uid: i64, expire_at: i64) -> Result<Self, String> {
+    /// 签发端构造：uid ∈ [1, 2^53-1]、exp ∈ [1, 10^11)、ver ∈ [0, 10^10)。签发端
+    /// 自己就把值域收住，放出去的凭证若带一个边缘认不出的 uid，症状是「签发成功、
+    /// 边缘静默拒」。
+    pub fn of(uid: i64, expire_at: i64, version: u64) -> Result<Self, String> {
         if uid <= 0 {
             return Err("uid 必须为正整数".to_string());
         }
@@ -91,25 +103,36 @@ impl DspPayload {
                 "exp 超出秒级可信范围（须小于 {MAX_PLAUSIBLE_EPOCH_SECONDS}），疑似把秒写成了毫秒"
             ));
         }
-        Ok(Self { uid, expire_at })
+        if version > MAX_PAYLOAD_VERSION {
+            return Err(format!("ver 超出可信范围（须 ≤ {MAX_PAYLOAD_VERSION}）"));
+        }
+        Ok(Self {
+            uid,
+            expire_at,
+            version,
+        })
     }
 
-    /// 解析 payload 原文：结构合法且 uid / exp 在值域内才返回 `Some`。
+    /// 解析 payload 原文：结构合法且 uid / exp / ver 在值域内才返回 `Some`。
     pub fn parse(raw: &str) -> Option<Self> {
         if raw.is_empty() || raw.len() > PAYLOAD_MAX_LENGTH {
             return None;
         }
         let groups = CANONICAL.captures(raw)?;
-        // 位数上限（16 / 12 位）保证了 i64 一定放得下，parse 不会溢出。
+        // 位数上限（16 / 12 / 10 位）保证了 i64 / u64 一定放得下，parse 不会溢出。
         let uid: i64 = groups.get(1)?.as_str().parse().ok()?;
         let expire_at: i64 = groups.get(2)?.as_str().parse().ok()?;
+        let version: u64 = groups.get(3)?.as_str().parse().ok()?;
         // 值域是判据：正则只保证形态（位数），这里保证「这个数落在判据线以内」。
-        Self::of(uid, expire_at).ok()
+        Self::of(uid, expire_at, version).ok()
     }
 
     /// 规范形态的 payload 原文，也是第一段签名覆盖的内容。
     pub fn serialize(&self) -> String {
-        format!("uid={}&exp={}", self.uid, self.expire_at)
+        format!(
+            "uid={}&exp={}&ver={}",
+            self.uid, self.expire_at, self.version
+        )
     }
 
     pub fn uid(&self) -> i64 {
@@ -118,6 +141,10 @@ impl DspPayload {
 
     pub fn expire_at(&self) -> i64 {
         self.expire_at
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// 是否已过期：`now - tolerance > exp`。
@@ -212,42 +239,44 @@ mod tests {
     /// 规范形态：字段顺序固定、无空白；uid / exp 原样输出。
     #[test]
     fn payload_serializes_in_canonical_form() {
-        let payload = DspPayload::of(42, 1_700_000_000).expect("valid payload");
-        assert_eq!(payload.serialize(), "uid=42&exp=1700000000");
+        let payload = DspPayload::of(42, 1_700_000_000, 0).expect("valid payload");
+        assert_eq!(payload.serialize(), "uid=42&exp=1700000000&ver=0");
         assert_eq!(payload.uid(), 42);
         assert_eq!(payload.expire_at(), 1_700_000_000);
+        assert_eq!(payload.version(), 0);
     }
 
     /// 签发端的值域：uid ∈ [1, 2^53-1]、exp ∈ [1, 10^11)。
     #[test]
     fn payload_of_enforces_issue_ranges() {
-        assert!(DspPayload::of(0, 1_700_000_000).is_err());
-        assert!(DspPayload::of(-1, 1_700_000_000).is_err());
-        assert!(DspPayload::of(MAX_SAFE_INTEGER, 1_700_000_000).is_ok());
-        assert!(DspPayload::of(MAX_SAFE_INTEGER + 1, 1_700_000_000).is_err());
-        assert!(DspPayload::of(1, 0).is_err());
-        assert!(DspPayload::of(1, -5).is_err());
-        assert!(DspPayload::of(1, MAX_PLAUSIBLE_EPOCH_SECONDS - 1).is_ok());
-        assert!(DspPayload::of(1, MAX_PLAUSIBLE_EPOCH_SECONDS).is_err());
+        assert!(DspPayload::of(0, 1_700_000_000, 0).is_err());
+        assert!(DspPayload::of(-1, 1_700_000_000, 0).is_err());
+        assert!(DspPayload::of(MAX_SAFE_INTEGER, 1_700_000_000, 0).is_ok());
+        assert!(DspPayload::of(MAX_SAFE_INTEGER + 1, 1_700_000_000, 0).is_err());
+        assert!(DspPayload::of(1, 0, 0).is_err());
+        assert!(DspPayload::of(1, -5, 0).is_err());
+        assert!(DspPayload::of(1, MAX_PLAUSIBLE_EPOCH_SECONDS - 1, 0).is_ok());
+        assert!(DspPayload::of(1, MAX_PLAUSIBLE_EPOCH_SECONDS, 0).is_err());
     }
 
     /// 解析接受规范形态与上界值；前导零合法（签名覆盖原文，串不同即不同）。
     #[test]
     fn payload_parse_accepts_canonical_and_leading_zeros() {
-        let payload = DspPayload::parse("uid=42&exp=1700000000").expect("canonical");
-        assert_eq!(payload.serialize(), "uid=42&exp=1700000000");
+        let payload = DspPayload::parse("uid=42&exp=1700000000&ver=0").expect("canonical");
+        assert_eq!(payload.serialize(), "uid=42&exp=1700000000&ver=0");
+        assert_eq!(payload.version(), 0);
 
         // uid 16 位、exp 12 位：位数上限与值域上限严格对应
         assert_eq!(
-            DspPayload::parse("uid=9007199254740991&exp=99999999999")
+            DspPayload::parse("uid=9007199254740991&exp=99999999999&ver=0")
                 .map(|payload| payload.serialize()),
-            Some("uid=9007199254740991&exp=99999999999".to_string())
+            Some("uid=9007199254740991&exp=99999999999&ver=0".to_string())
         );
         // 前导零：数值相同、串不同，两者都能解析；序列化回规范形态。
         // exp 补到 12 位为止——13 位（再多补一个零）超出位数上限，与 Java 同样被拒。
-        let zeros = DspPayload::parse("uid=000123&exp=001700000000").expect("leading zeros");
-        assert_eq!(zeros.serialize(), "uid=123&exp=1700000000");
-        assert!(DspPayload::parse("uid=000123&exp=0001700000000").is_none());
+        let zeros = DspPayload::parse("uid=000123&exp=001700000000&ver=0").expect("leading zeros");
+        assert_eq!(zeros.serialize(), "uid=123&exp=1700000000&ver=0");
+        assert!(DspPayload::parse("uid=000123&exp=0001700000000&ver=0").is_none());
     }
 
     /// 形态拒绝：换行、空白、多字段、乱序、缺字段、重复字段、非数字、位数超限。
@@ -287,23 +316,23 @@ mod tests {
     /// 必然 ≥ 10^12）。
     #[test]
     fn payload_parse_rejects_overlong_digit_runs() {
-        assert!(DspPayload::parse("uid=1234567890123456&exp=2").is_some());
-        assert!(DspPayload::parse("uid=12345678901234567&exp=2").is_none());
-        assert!(DspPayload::parse("uid=1&exp=100000000000").is_none());
-        assert!(DspPayload::parse("uid=1&exp=123456789012").is_none());
+        assert!(DspPayload::parse("uid=1234567890123456&exp=2&ver=0").is_some());
+        assert!(DspPayload::parse("uid=12345678901234567&exp=2&ver=0").is_none());
+        assert!(DspPayload::parse("uid=1&exp=100000000000&ver=0").is_none());
+        assert!(DspPayload::parse("uid=1&exp=123456789012&ver=0").is_none());
         // 位数合法但值域越界：uid=0、exp=0、exp=10^11-1 合法 / 10^11 不合法
-        assert!(DspPayload::parse("uid=0&exp=2").is_none());
-        assert!(DspPayload::parse("uid=0000000000000000&exp=2").is_none());
-        assert!(DspPayload::parse("uid=1&exp=000000000000").is_none());
-        assert!(DspPayload::parse(&format!("uid=1&exp={:0>12}", 1)).is_some());
+        assert!(DspPayload::parse("uid=0&exp=2&ver=0").is_none());
+        assert!(DspPayload::parse("uid=0000000000000000&exp=2&ver=0").is_none());
+        assert!(DspPayload::parse("uid=1&exp=000000000000&ver=0").is_none());
+        assert!(DspPayload::parse(&format!("uid=1&exp={:0>12}&ver=0", 1)).is_some());
     }
 
     /// exp ≥ 10^11 的拒绝不依赖位数：12 位的 `100000000000` 恰好是判据线本身。
     #[test]
     fn payload_parse_rejects_millisecond_epoch() {
-        assert!(DspPayload::parse("uid=1&exp=1700000000000").is_none());
-        assert!(DspPayload::parse("uid=1&exp=99999999999").is_some());
-        assert!(DspPayload::parse("uid=1&exp=100000000000").is_none());
+        assert!(DspPayload::parse("uid=1&exp=1700000000000&ver=0").is_none());
+        assert!(DspPayload::parse("uid=1&exp=99999999999&ver=0").is_some());
+        assert!(DspPayload::parse("uid=1&exp=100000000000&ver=0").is_none());
     }
 
     /// 长度 > 64 字节一律拒（规范形态最长 37 字节）。
@@ -313,15 +342,20 @@ mod tests {
         assert!(long.len() > 64);
         assert!(DspPayload::parse(&long).is_none());
         // 位数上限形态（37 字节）仍可解析（前导零填充）
-        let widest = format!("uid={}1&exp={}2", "0".repeat(15), "0".repeat(11));
-        assert_eq!(widest.len(), 37);
+        let widest = format!(
+            "uid={}1&exp={}2&ver={}0",
+            "0".repeat(15),
+            "0".repeat(11),
+            "0".repeat(9)
+        );
+        assert_eq!(widest.len(), 52);
         assert!(DspPayload::parse(&widest).is_some());
     }
 
     /// 过期判定：`now - tolerance > exp`，容差边界恰好相等不算过期。
     #[test]
     fn payload_expiry_uses_tolerance() {
-        let payload = DspPayload::of(1, 1_000).expect("payload");
+        let payload = DspPayload::of(1, 1_000, 0).expect("payload");
         assert!(!payload.is_expired(1_000, 0));
         assert!(!payload.is_expired(1_000, 10));
         assert!(!payload.is_expired(1_010, 10));

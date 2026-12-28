@@ -300,7 +300,19 @@ pub async fn do_save(
                 user_id: Set(user_id),
                 data: Set(serde_json::to_value(&[entry])?),
             };
-            archive_model::Entity::insert(am).exec(db).await?;
+            // 唯一索引兜底（round-13 P3）：并发首存同一槽位只有一方成功，落败方
+            // 按「槽位下标冲突」的业务文案返回（与上方 PUT 冲突分支同一文案），
+            // 而不是把 23505 暴露成通用 500。
+            archive_model::Entity::insert(am)
+                .exec(db)
+                .await
+                .map_err(|error| {
+                    if crate::functions::api::is_unique_violation(&error) {
+                        DomainError::Business("槽位下标冲突，请重新选择下标".into()).into()
+                    } else {
+                        anyhow::Error::from(error)
+                    }
+                })?;
         },
     }
     // RBoolean 契约：成功写入返回 true

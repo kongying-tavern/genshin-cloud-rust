@@ -147,7 +147,19 @@ async fn main() -> Result<()> {
 /// 则跳过——迁移体系的幂等语义下重复跑本 bin 不会重复造号。
 async fn ensure_admin_account(db: &sea_orm::DatabaseConnection) -> Result<()> {
     let username = std::env::var("INIT_ADMIN_USERNAME").unwrap_or_else(|_| "admin".into());
-    let password = std::env::var("INIT_ADMIN_PASSWORD").unwrap_or_else(|_| "admin123".into());
+    // 密码必须显式给定（round-13 P3）：固定默认值 `admin123` 是「看过文档的
+    // 人都能登进任何用本 bin 播种过的库」——与 JWT_SECRET 的占位符拒绝同一
+    // 条 fail-fast 纪律。`.env.example` 已把 INIT_ADMIN_PASSWORD 列为该工具
+    // 的必填项。
+    let password = std::env::var("INIT_ADMIN_PASSWORD")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "INIT_ADMIN_PASSWORD is required to seed the dev admin account                  (refusing the insecure default; see .env.example)"
+            )
+        })?;
 
     let existing = sys_user_entity::Entity::find()
         .filter(sys_user_entity::Column::RoleId.eq(_utils::types::SystemUserRole::Admin))
@@ -354,6 +366,42 @@ async fn check_schema_constraints(db: &sea_orm::DatabaseConnection, schema: &str
         }
         for entry in &length_mismatch {
             println!("  drift    varchar 长度不符：{entry}");
+        }
+    }
+
+    // round-13：可空性核对（curated list）。Java 模型标 NOT NULL、Rust 实体建成
+    // 可空的 TEXT 列——共享库已经是 NOT NULL（no-op），全新库经迁移
+    // m20261228 收紧后亦然。清单随发现随扩。
+    let mut not_null_missing: Vec<String> = Vec::new();
+    for (table, column) in _migration::EXPECTED_NOT_NULL_COLUMNS {
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT is_nullable FROM information_schema.columns              WHERE table_schema = $1 AND table_name = $2 AND column_name = $3",
+            [schema.into(), (*table).into(), (*column).into()],
+        );
+        let is_nullable: Option<String> = db
+            .query_one_raw(stmt)
+            .await?
+            .and_then(|row| row.try_get::<Option<String>>("", "is_nullable").ok())
+            .flatten();
+        match is_nullable.as_deref() {
+            Some("NO") => {},
+            Some(other) => {
+                not_null_missing.push(format!("{table}.{column} (is_nullable = {other:?})"));
+            },
+            None => not_null_missing.push(format!("{table}.{column} (column not found)")),
+        }
+    }
+    if not_null_missing.is_empty() {
+        println!(
+            "  ok       可空性：{} 列全部 NOT NULL",
+            _migration::EXPECTED_NOT_NULL_COLUMNS.len()
+        );
+    } else {
+        drift = true;
+        println!("  drift    可空性不符（须 NOT NULL）：");
+        for entry in &not_null_missing {
+            println!("      - {entry}");
         }
     }
     Ok(drift)

@@ -79,9 +79,13 @@ pub struct CachedPage {
 /// In-process page cache. Java uses Caffeine with a similar TTL; moka is the
 /// Rust equivalent. The TTL bounds staleness until the refresh endpoints are
 /// wired to an explicit invalidation channel (PLAN.md M4 / F10).
+///
+/// 容量按压缩后的页面字节数计（round-13 P3）：条目数上限会随数据集增长——
+/// 页数 × 单页体积没有天然上界；字节上限让常驻集与页数、单页大小都解耦。
 static BIN_CACHE: Lazy<moka::future::Cache<String, CachedPage>> = Lazy::new(|| {
     moka::future::Cache::builder()
-        .max_capacity(10_000)
+        .max_capacity(256 * 1024 * 1024) // 256 MiB of compressed page bodies
+        .weigher(|_key, page: &CachedPage| u32::try_from(page.bytes.len()).unwrap_or(u32::MAX))
         .time_to_live(Duration::from_secs(3600))
         .build()
 });
@@ -188,6 +192,12 @@ static RESULT_CACHE: Lazy<moka::future::Cache<String, Vec<ResultEntry>>> = Lazy:
 /// invalidated key was amplified N×. Key cardinality is bounded (role
 /// flag-set × domain), so the map stays small; entries are never removed — an
 /// idle entry costs one uncontended async acquire.
+///
+/// 键必须是**不带 epoch 前缀的逻辑键**（round-13 P2）：`get_result_cached`
+/// 的缓存键带 epoch 前缀，而 epoch 随每次内容写入推进——若拿它当锁键，每
+/// 次写后的首轮读都会在前缀下新建一批永不回收的锁条目，map 按写入量单调
+/// 增长（慢烧内存泄漏）。逻辑键基数有界；跨 epoch 的串行化无害——拿锁后
+/// 与落盘前的两次 epoch 复查保证了正确性。
 static COMPUTE_LOCKS: Lazy<
     std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 > = Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -220,9 +230,10 @@ pub async fn get_result_cached(
     if let Some(cached) = RESULT_CACHE.get(&cache_key).await {
         return Ok(cached);
     }
-    // 同一 key 的并发冷未命中在此串行化；拿到锁后胜者可能已经回填了
-    // moka，所以先复查缓存再决定是否真的计算。
-    let lock = compute_lock(&cache_key);
+    // 同一逻辑 key 的并发冷未命中在此串行化（锁键不带 epoch，见
+    // [`COMPUTE_LOCKS`]）；拿到锁后胜者可能已经回填了 moka，所以先复查缓存
+    // 再决定是否真的计算。
+    let lock = compute_lock(&key);
     let _guard = lock.lock().await;
     if let Some(cached) = RESULT_CACHE.get(&cache_key).await {
         return Ok(cached);

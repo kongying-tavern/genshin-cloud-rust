@@ -29,6 +29,7 @@ use anyhow::{Context, Result, bail};
 
 // up/down/status 等都是 MigratorTrait 的关联函数，trait 必须在作用域内。
 use _migration::{Migrator, MigratorTrait};
+use sea_orm_migration::sea_orm::ConnectionTrait;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -40,6 +41,21 @@ async fn main() -> Result<()> {
         .context("connect for migration CLI")?;
 
     let cmd = args.first().map(String::as_str);
+    // 进程级咨询锁串行化并发 `up`（round-13 P3）：sea-orm-migration 自己不
+    // 加锁，两个并发 up 会在 seaql_migrations 的 INSERT 上抢跑（一方报错）。
+    // 改状态/建表的子命令统一用一把按 schema 命名的会话级锁；只读 status 不加。
+    // 锁在连接关闭时自动释放（pg_advisory_unlock 无需显式调用）。
+    if matches!(
+        cmd,
+        Some("up") | Some("down") | Some("fresh") | Some("refresh")
+    ) {
+        let schema = _database::default_schema();
+        db.execute_unprepared(&format!(
+            "SELECT pg_advisory_lock(hashtext('gcs:migrate:{schema}'))"
+        ))
+        .await
+        .context("take migration advisory lock")?;
+    }
     match cmd {
         // 无参数默认 status：最常用的只读检查，作为缺省行为不会破坏任何
         // 东西；其余破坏性操作（down/fresh/refresh）必须显式敲出来。
