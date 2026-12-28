@@ -1089,6 +1089,36 @@ Admin（`invitation.rs`）、非管理員改自己資料時 `role_id` / `accessP
     `parent_id IN (…) OR parent_id = id`，即把自指的頂層列也算進來。這是前端
     樹契約（`typeManager` 用 `[-1]` 取根）依賴的行為。
 
+## 2026-12-25 第七波修復（第十三輪盲審）
+
+第十三輪盲審（對 2026-12-24 無 Redis / PG TokenStore / DSP 新架構的盲掃）零 P1，
+兩條 P2 均為「只增不減」的慢燒項，本波閉環：
+
+- **會話表過期清理**（P2）。`rbac_sessions` / `oauth_refresh_tokens` 只增不減：
+  無任何讀路徑會刪過期行，匿名 `client_credentials` 每次發簽還固定留下兩行永
+  不可認領的記錄（響應不帶 `refresh_token`、refresh 端點對 sub=0 直接拒絕）。
+  現在組合根起一個週期任務（啟動 1 分鐘後首輪，此後每小時，停機即退出）呼叫
+  `TokenStore::sweep_expired()`（PG 走 Kirino 的 `cleanup_expired` /
+  `sweep(now)`，進程內實現按過期點清表）；`client_credentials` 只寫 access 會話。
+- **結果緩存單飛鎖不再按 epoch 取鍵**（P2）。`COMPUTE_LOCKS` 的鍵原是帶 epoch
+  前綴的緩存鍵，而 epoch 隨每次內容寫入推進——每次寫後的首輪讀都會在新前綴下
+  建一批永不回收的鎖條目（按寫入量單調增長的記憶體洩漏）。鎖鍵改回不帶前綴的
+  邏輯鍵（基數有界；epoch 復查仍在，語義不變）。
+- **新增兩個每 IP 限流**：`/cdn` 代理（`CDN_RATE_LIMIT_PER_MINUTE`，默認 300）
+  與 `POST /dsp/verify`（`DSP_VERIFY_RATE_LIMIT_PER_MINUTE`，默認 300）——兩者
+  都未鑑權可達、`nest_service` 與 DSP 路由都在 `api/mod.rs` 的限流層之外。
+- **圖片代理端口收緊**：白名單仍按 host 匹配，但只放行 scheme 默認端口
+  （http:80 / https:443），白名單站的任意端口不再可被 `/cdn` 代理訪問。
+- **登入按帳號維度限流**（防分布式噴灑）：同一登入名 15 分鐘內累計憑據失敗
+  ≥ 10 次即按「密碼錯誤」同文案拒絕，不論來源 IP；成功登入清零，內部故障
+  不計入。
+- **小修**：`Host` 頭拼 302 Location 前做 host[:port] 形狀校驗；`init_db`
+  播種 dev 管理員必須顯式設定 `INIT_ADMIN_PASSWORD`（拒絕內建 `admin123`）；
+  遷移 CLI 在建表類子命令前取會話級諮詢鎖串行化並發 `up`；檔案/邀請/關聯寫入
+  的並發 23505 統一映射為業務文案；檔案頁緩存的容量改為按字節加權（256 MiB）；
+  `marker_doc` 三處全量編碼尾巴挪進 `spawn_blocking`；DSP 兩條拒因文案對齊
+  Java 分支。
+
 ## 跟進事項
 
 - 上述差距項排入迭代 backlog（見根目錄 `PLAN.md`），

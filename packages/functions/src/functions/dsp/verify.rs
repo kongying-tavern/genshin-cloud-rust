@@ -26,8 +26,8 @@ pub mod deny {
     pub const OUTSIDE_WINDOW: &str = "回流时间超出允许窗口（疑似重放）";
     pub const BAD_SIGNATURE_SHAPE: &str = "signature 形态不对（须为 64 字符小写 hex）";
     pub const SIGNATURE_MISMATCH: &str = "第二段签名与服务端算出的不一致";
-    pub const BAD_PAYLOAD: &str = "载荷格式不合法（不是预期的 uid / exp 结构）";
-    pub const EXPIRED: &str = "DSP 凭证已过期";
+    pub const BAD_PAYLOAD: &str = "票面格式不合法（不是预期的 uid / exp 结构）";
+    pub const EXPIRED: &str = "票据已过期";
     pub const BUSINESS_DENIED: &str = "业务判定不通过";
     pub const BAD_JSON: &str = "请求体不是合法 JSON，或字段类型不对";
     pub const BAD_CONTENT_TYPE: &str = "请求的 Content-Type 不是 application/json";

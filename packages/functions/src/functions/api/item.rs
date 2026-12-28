@@ -580,7 +580,14 @@ pub async fn do_join_type(
             type_id: Set(type_id),
             item_id: Set(item_id),
         };
-        active.insert(&txn).await?;
+        // 唯一索引兜底（round-13 P3）：并发同 (item, type) 关联只有一方成功，
+        // 落败方按「追加语义」静默跳过（目标状态已达成），不把 23505 暴露成 500。
+        if let Err(error) = active.insert(&txn).await {
+            if super::is_unique_violation(&error) {
+                continue;
+            }
+            return Err(error.into());
+        }
     }
     txn.commit().await?;
     super::binary_doc::invalidate_item_doc_cache(db).await;

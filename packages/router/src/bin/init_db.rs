@@ -147,7 +147,19 @@ async fn main() -> Result<()> {
 /// 则跳过——迁移体系的幂等语义下重复跑本 bin 不会重复造号。
 async fn ensure_admin_account(db: &sea_orm::DatabaseConnection) -> Result<()> {
     let username = std::env::var("INIT_ADMIN_USERNAME").unwrap_or_else(|_| "admin".into());
-    let password = std::env::var("INIT_ADMIN_PASSWORD").unwrap_or_else(|_| "admin123".into());
+    // 密码必须显式给定（round-13 P3）：固定默认值 `admin123` 是「看过文档的
+    // 人都能登进任何用本 bin 播种过的库」——与 JWT_SECRET 的占位符拒绝同一
+    // 条 fail-fast 纪律。`.env.example` 已把 INIT_ADMIN_PASSWORD 列为该工具
+    // 的必填项。
+    let password = std::env::var("INIT_ADMIN_PASSWORD")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "INIT_ADMIN_PASSWORD is required to seed the dev admin account                  (refusing the insecure default; see .env.example)"
+            )
+        })?;
 
     let existing = sys_user_entity::Entity::find()
         .filter(sys_user_entity::Column::RoleId.eq(_utils::types::SystemUserRole::Admin))

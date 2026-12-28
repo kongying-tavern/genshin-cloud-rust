@@ -73,6 +73,20 @@ pub trait TokenStore: Send + Sync + std::fmt::Debug {
 
     /// 吊销该用户的全部会话（登出全部 / 踢人 / 降权 / 改密 / 删号）。
     async fn revoke_all(&self, subject_id: i64) -> Result<()>;
+
+    /// 回收已过期的会话行，返回删除的行数（round-13 P2）。
+    ///
+    /// 会话行按发签增长（30 分钟节奏的 access + 每次 login/refresh 一条
+    /// refresh 凭证），过期行**没有任何读路径会顺手删它**：`get_access` 只做
+    /// 过期判断，`claim_refresh` 只在认领时删除；匿名的
+    /// `client_credentials` 每次发签更是固定留下两行永不被认领的记录。
+    /// 不回收的话 `rbac_sessions` / `oauth_refresh_tokens` 按流量单调增长，
+    /// 膨胀最终拖慢鉴权热路径所在的表、vacuum 与备份。由组合根的周期任务
+    /// 定期调用；实现走各自的过期索引。默认 no-op：不持有过期行的实现
+    /// （测试替身）无需覆盖。
+    async fn sweep_expired(&self) -> Result<u64> {
+        Ok(0)
+    }
 }
 
 // ── 进程内实现的键名 ──────────────────────────────────────────────────────
@@ -406,6 +420,26 @@ impl TokenStore for PgTokenStore {
             .context("end sessions for subject failed")?;
         Ok(())
     }
+
+    async fn sweep_expired(&self) -> Result<u64> {
+        use kirino::auth::store::ConsumableStore;
+        use kirino::rbac::store::persistence::PersistentSessionStore;
+
+        // 两条 DELETE 都走建表时就位的过期索引（idx_rbac_sessions_expires /
+        // idx_oauth_refresh_tokens_expires）；会话表的 SQL 不带 schema 限定，
+        // 与其余 kirino 会话操作一致地落在连接的 search_path 上。
+        let sessions = self
+            .sessions
+            .cleanup_expired()
+            .await
+            .context("sweep expired access sessions failed")? as u64;
+        let refresh = self
+            .refresh
+            .sweep(chrono::Utc::now())
+            .await
+            .context("sweep expired refresh tokens failed")?;
+        Ok(sessions.saturating_add(refresh))
+    }
 }
 
 // ── 未配置（测试专用）─────────────────────────────────────────────────────
@@ -608,6 +642,14 @@ impl TokenStore for InMemoryTokenStore {
         self.lock()
             .retain(|key, _| !key.starts_with(&access_prefix) && !key.starts_with(&refresh_prefix));
         Ok(())
+    }
+
+    async fn sweep_expired(&self) -> Result<u64> {
+        let now = Instant::now();
+        let mut map = self.lock();
+        let before = map.len();
+        map.retain(|_, entry| entry.expires_at > now);
+        Ok((before - map.len()) as u64)
     }
 }
 

@@ -231,10 +231,15 @@ fn token_response(body: impl IntoResponse) -> Response {
 /// `getServerName()` + 端口）。不带 [`framework::GatewayGenerated`]：它由 api-core
 /// 产生，带 `Date`。
 fn login_redirect(host: Option<&HeaderValue>) -> Response {
+    // Host 头是客户端可写输入（round-13 P3：`Host: evil.example` 会把
+    // 302 的 Location 指到外部）。只接受合法的 host[:port] 形态：字母数字、
+    // 连字符、点、冒号（IPv6 的 [] 也要放行），其余（含 `/`、`@`、空白、
+    // 控制字符）一律回退 localhost。与 Java 的 `getServerName()` 取值语义
+    // 一致（取 Host 的 authority 段），但不反射畸形输入。
     let authority = host
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .filter(|value| valid_host_authority(value))
         .unwrap_or("localhost");
     let location = HeaderValue::from_str(&format!("http://{authority}/login"))
         .unwrap_or_else(|_| HeaderValue::from_static("http://localhost/login"));
@@ -252,6 +257,17 @@ fn login_redirect(host: Option<&HeaderValue>) -> Response {
 /// 解码 `Authorization: Basic` 的 base64 载荷。Spring `BasicAuthenticationConverter`
 /// 用 `Base64.getDecoder()`（标准字母表、不强制补位）；解析失败被当作「未携带
 /// 凭据」，这里同样返回 `None`。
+/// Host 头的合法形态：host[:port]（含 `[IPv6]`）。拒绝空串、userinfo（`@`）、
+/// 路径（`/`）、空白与控制字符。
+fn valid_host_authority(value: &str) -> bool {
+    if value.is_empty() || value.len() > 255 {
+        return false;
+    }
+    value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']' | '_'))
+}
+
 fn decode_basic_payload(encoded: &str) -> Option<String> {
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 

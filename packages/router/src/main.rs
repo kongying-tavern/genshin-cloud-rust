@@ -121,6 +121,30 @@ fn build_logger(file: Option<std::fs::File>) -> env_logger::Builder {
 /// shutdown 等待 HTTP 在途请求排空。axum 会等所有连接关闭才退出，长连
 /// WS 若不主动断开会把进程在停机窗口内一直挂住——所以 WS 侧必须配合
 /// 先关（停机广播的实现见 `_functions::functions::ws`）。
+/// 会话表过期清理任务（round-13 P2）：启动 1 分钟后清一次存量，此后每
+/// 小时一轮。删除走各自的过期索引；失败只告警不退出——下一轮会再试。
+/// 停机信号（WS 广播同一 watch）到达即退出，不拖慢停机排空。
+async fn session_sweep_task(store: _database::SharedTokenStore) {
+    // 首轮延后 1 分钟：让启动路径（迁移预热、端口绑定）先行，也把「清上次
+    // 停机前的存量」与进程冷启动的其它 IO 错开。
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut shutdown = _functions::functions::ws::shutdown_subscribe();
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => match store.sweep_expired().await {
+                Ok(0) => {},
+                Ok(removed) => log::info!("expired session sweep removed {removed} rows"),
+                Err(error) => {
+                    log::warn!("expired session sweep failed, will retry next tick: {error:#}");
+                },
+            },
+            _ = shutdown.changed() => break,
+        }
+    }
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -204,6 +228,11 @@ async fn main() -> Result<()> {
     // 同一 Arc 两路分发：State 供 handler 业务调用注入，全局供鉴权中间件
     // 的非阻塞读取（取舍说明见 routes::SharedDb 文档注释）。
     let db = init_db_conn().await?;
+
+    // 会话表过期清理（round-13 P2）：令牌按 30 分钟节奏签发，会话行只增不
+    // 减——过期行没有任何读路径会顺手删。每小时回收一次（首次在启动 1 分
+    // 钟后，清掉上次停机前遗留的存量）；停机信号到达即退出。
+    tokio::spawn(session_sweep_task(db.token_store.clone()));
 
     // Socket.IO 兼容通道：挂在 Java 的上下文路径（默认 /ws），与裸 WS
     // /ws/{userId} 按请求分流；事件经共享注册表转发给两种客户端。

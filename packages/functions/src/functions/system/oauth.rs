@@ -623,6 +623,72 @@ fn client_auth_fail_key(ip: SocketAddr) -> String {
     format!("oauth_client_auth_fail:{}", ip.ip())
 }
 
+/// 账号维度的喷洒限流（round-13 P3）：IP 维度的 5 次/分钟挡不住分布式
+/// 喷洒——攻击者每个 IP 只打 4 次失败就换源，账号侧没有任何信号。这里按
+/// **登录名**再设一档：同一账号在 15 分钟窗口内累计失败 ≥ 10 次（无论来源
+/// 多少 IP）即拒绝本次尝试。判定只看**明确被拒**的凭据失败（DomainError）；
+/// 内部故障不计数，避免 DB 抖动把无辜用户锁在账号外。
+const ACCOUNT_SPRAY_LIMIT_PER_WINDOW: u32 = 10;
+const ACCOUNT_SPRAY_WINDOW_SECS: u64 = 900;
+
+static ACCOUNT_FAILURES: Lazy<std::sync::Mutex<std::collections::HashMap<String, (u32, i64)>>> =
+    Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// 清理窗口已过期的账号失败条目（防止按唯一用户名无限累积）。
+fn sweep_stale_account_failures(map: &mut std::collections::HashMap<String, (u32, i64)>, now: i64) {
+    map.retain(|_, (_, window_start)| {
+        now.saturating_sub(*window_start) < ACCOUNT_SPRAY_WINDOW_SECS as i64
+    });
+}
+
+fn account_failure_key(username: &str) -> String {
+    format!("acct_spray:{username}")
+}
+
+/// 当前窗口内该账号的累计失败次数。
+fn account_failure_count(username: &str) -> u32 {
+    let now = chrono::Utc::now().timestamp();
+    let key = account_failure_key(username);
+    let mut map = ACCOUNT_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    sweep_stale_account_failures(&mut map, now);
+    let entry = super::rate_limit::bounded_entry(
+        &mut map,
+        &key,
+        super::rate_limit::LOCAL_BUCKETS_CAP,
+        (0, now),
+    );
+    entry.0
+}
+
+/// 记一次该账号的明确凭据失败。
+fn record_account_failure(username: &str) {
+    let now = chrono::Utc::now().timestamp();
+    let key = account_failure_key(username);
+    let mut map = ACCOUNT_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+    sweep_stale_account_failures(&mut map, now);
+    let entry = super::rate_limit::bounded_entry(
+        &mut map,
+        &key,
+        super::rate_limit::LOCAL_BUCKETS_CAP,
+        (0, now),
+    );
+    entry.0 = entry.0.saturating_add(1);
+}
+
+/// 登录成功后清除该账号的失败计数：正常用户的偶尔手误不该在下一个窗口里
+/// 被喷洒阈值误伤。
+fn clear_account_failures(username: &str) {
+    ACCOUNT_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&account_failure_key(username));
+}
+
+/// 账号维度是否已达喷洒阈值。
+fn account_spray_exceeded(username: &str) -> bool {
+    account_failure_count(username) >= ACCOUNT_SPRAY_LIMIT_PER_WINDOW
+}
+
 /// 进程内占位：计数 +1 并返回当前计数，窗口自首次尝试起算（不续期）。
 fn reserve_counter_local(key: &str, window_secs: u64) -> u32 {
     let now = chrono::Utc::now().timestamp();
@@ -712,6 +778,31 @@ async fn store_session_pair(
     }
 }
 
+/// 只写 access 会话（fail-closed 语义与 [`store_session_pair`] 相同）。
+/// 匿名 `client_credentials` 发牌专用：`OauthAnonymousResponse` 没有
+/// refresh_token 字段，`oauth_refresh` 对 sub=0 也直接拒绝——写 refresh
+/// 会话只会留下一行**永不可认领**的死记录（round-13 P2，与过期清理配合
+/// 才能把会话表的增速压回真实登录流量）。
+async fn store_access_only(
+    db: &DatabaseConnectionMap,
+    subject_id: i64,
+    access_jti: Uuid,
+    access_payload: &serde_json::Value,
+) -> Result<()> {
+    let store = db.token_store.clone();
+    let required = store.required();
+    let access_ttl =
+        std::time::Duration::from_secs(EXPIRED_APPEND_DURATION.num_seconds().max(1) as u64);
+    let written = store
+        .put_access(subject_id, access_jti, access_payload, access_ttl)
+        .await;
+    match written {
+        Ok(_) => Ok(()),
+        Err(_) if required => Err(store_unavailable(store.as_ref())),
+        Err(_) => Ok(()),
+    }
+}
+
 /// 写登录审计日志（成功/失败统一入口）。失败路径（限流命中、用户不存在、
 /// QQ 未注册、密码错误）同样落库保证审计完整；user_id 未知时记 None。
 /// 审计写入失败不影响登录主流程（调用方按需忽略/透传）。
@@ -782,6 +873,14 @@ pub async fn oauth_password_login(
         .into());
     }
 
+    // 账号维度喷洒阈值（round-13 P3）：达到上限后按「密码错误」同一文案
+    // 拒绝，不写审计（阈值本身已把审计写入封顶）、不退 IP 额度——持续喷洒
+    // 会随后触发 IP 维度的限流。
+    let spray_key = account_failure_key(&username);
+    if account_spray_exceeded(&username) {
+        return Err(DomainError::Business("Invalid username or password".into()).into());
+    }
+
     let item = models::system::sys_user::Entity::find()
         .filter(models::system::sys_user::Column::DelFlag.eq(false))
         .filter(models::system::sys_user::Column::Username.eq(username))
@@ -796,6 +895,7 @@ pub async fn oauth_password_login(
         let _ = verify_password_async(password_raw, dummy_password_hash().await).await;
         // 与“密码错误”返回同一文案；额度已占用，不退还。
         // 用户不存在同样写失败审计日志（user_id 未知，记 None）
+        record_account_failure(&spray_key);
         let _ = record_login_log(db, None, ip, &user_agent, true, &[]).await;
         return Err(DomainError::Business("Invalid username or password".into()).into());
     };
@@ -806,6 +906,7 @@ pub async fn oauth_password_login(
     match &ret {
         Ok(outcome) => {
             refund_login_attempt(ip);
+            clear_account_failures(&spray_key);
             // 登录成功：is_error = !isDeviceAccessible（Java
             // AuthorizationServerConfiguration.java:84），accessPaths 填逐策略结果。
             // 审计落库失败不得让已签发令牌的登录翻成 500（round-8 P3-07）：
@@ -825,10 +926,18 @@ pub async fn oauth_password_login(
                 );
             }
         },
-        Err(_) => {
+        Err(error) => {
             // 密码错误 / 内部故障：额度已占用；Rust 审计加固（Java 不落日志），
             // 恒 is_error = true、accessPaths = []。审计故障同样不传播：登录
             // 失败的响应形态（业务错误）优先于审计故障（round-8 P3-07）。
+            // 喷洒计数只认「凭据被明确拒绝」（DomainError）；内部故障不计数，
+            // 避免基础设施抖动把无辜用户锁在账号外（round-13 P3）。
+            if error
+                .chain()
+                .any(|cause| cause.downcast_ref::<DomainError>().is_some())
+            {
+                record_account_failure(&spray_key);
+            }
             if let Err(error) =
                 record_login_log(db, Some(user_id), ip, &user_agent, true, &[]).await
             {
@@ -1093,18 +1202,16 @@ pub async fn oauth_client_credentials(
 
     let scope_enum = map_scope(&scope)?;
 
-    // access/refresh 用不同 jti 并带 token_type 声明（与 issue_token 一致）
     let access_jti = Uuid::now_v7();
-    let refresh_jti = Uuid::now_v7();
     let now = chrono::Utc::now();
     let access_token =
         generate_token(now, id, access_jti, "access", EXPIRED_APPEND_DURATION).await?;
-    let _refresh_token =
-        generate_token(now, id, refresh_jti, "refresh", REFRESH_APPEND_DURATION).await?;
 
-    // 对于匿名/客户端凭据，存储一个简单的标记。
-    let payload = serde_json::json!({"anon": true});
-    store_session_pair(db, id, access_jti, &payload, refresh_jti).await?;
+    // 对于匿名/客户端凭据，存储一个简单的标记。只写 access 会话：响应不带
+    // refresh_token、refresh 端点对 sub=0 直接拒绝，refresh JWT 的生成（一次
+    // RSA 签名）与 refresh 会话行都是纯浪费（round-13 P2）。
+    let payload = serde_json::json!({ "anon": true });
+    store_access_only(db, id, access_jti, &payload).await?;
 
     Ok(OauthAnonymousResponse {
         access_token,

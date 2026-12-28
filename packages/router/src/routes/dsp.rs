@@ -83,6 +83,26 @@ pub fn verify_router() -> axum::Router<crate::routes::SharedDb> {
     axum::Router::new().route("/dsp/verify", axum::routing::post(verify_handler))
 }
 
+/// `/dsp/verify` 的默认每 IP 请求上限（次/分钟）。
+const DEFAULT_DSP_VERIFY_RATE_LIMIT_PER_MINUTE: u32 = 300;
+
+/// 解析 `DSP_VERIFY_RATE_LIMIT_PER_MINUTE`（`0` / 非法值回退默认并告警）。
+fn dsp_verify_rate_limit(raw: Option<&str>) -> u32 {
+    const FALLBACK: u32 = DEFAULT_DSP_VERIFY_RATE_LIMIT_PER_MINUTE;
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return FALLBACK;
+    };
+    match raw.parse::<u32>() {
+        Ok(0) | Err(_) => {
+            tracing::warn!(
+                "DSP_VERIFY_RATE_LIMIT_PER_MINUTE={raw:?} is not a positive integer, falling back to {FALLBACK}"
+            );
+            FALLBACK
+        },
+        Ok(limit) => limit,
+    }
+}
+
 /// `POST /dsp/verify` 的 axum handler：读取请求体后交给纯函数 [`verify_body`]。
 pub async fn verify_handler(req: Request) -> Response {
     let Some(config) = current() else {
@@ -93,6 +113,31 @@ pub async fn verify_handler(req: Request) -> Response {
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .map(|connect_info| connect_info.0);
+    // `POST /dsp/verify` 免鉴权（Java 同形），因此按 IP 限流（round-13 P3）：
+    // 每次请求都要做一次 64 KiB 上限的 JSON 解析 + HMAC，脚本化紧循环可
+    // 无成本地持续打。默认 300 次/分钟，远超真实边缘回流的频率。
+    if let Some(addr) = remote
+        && _functions::functions::system::rate_limit::enforce_local_ip_rate_limit(
+            "dsp_verify",
+            addr.ip(),
+            dsp_verify_rate_limit(
+                std::env::var("DSP_VERIFY_RATE_LIMIT_PER_MINUTE")
+                    .ok()
+                    .as_deref(),
+            ),
+            60,
+        )
+        .is_err()
+    {
+        return Response::builder()
+            .status(axum::http::StatusCode::TOO_MANY_REQUESTS)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(axum::body::Body::from(
+                serde_json::json!({ "message": "too many requests" }).to_string(),
+            ))
+            .expect("429 response builds");
+    }
     let content_type = req
         .headers()
         .get(header::CONTENT_TYPE)
