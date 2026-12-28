@@ -29,6 +29,7 @@ pub mod deny {
     pub const BAD_PAYLOAD: &str = "票面格式不合法（不是预期的 uid / exp 结构）";
     pub const EXPIRED: &str = "票据已过期";
     pub const BUSINESS_DENIED: &str = "业务判定不通过";
+    pub const REVOKED: &str = "凭证已被吊销（主体会话版本已推进）";
     pub const BAD_JSON: &str = "请求体不是合法 JSON，或字段类型不对";
     pub const BAD_CONTENT_TYPE: &str = "请求的 Content-Type 不是 application/json";
 }
@@ -66,6 +67,13 @@ pub fn parse_request(body: &[u8]) -> Option<DspVerifyRequest> {
 /// 资源」，一档结论；接入封禁名单、订阅等级、额度剩余等动态权限时改这里。
 pub fn business_decision(_ticket: &DspPayload) -> bool {
     true
+}
+
+/// 吊销判定（round-13）：凭证里盖的会话版本锚点落后于主体的当前锚点
+/// （降权 / 踢人 / 改密触发过吊销）→ 已吊销。相等或更新 → 有效。
+/// Java 分支无此判定——登记偏离（吊销通道对 CDN 凭证生效）。
+pub fn stale_ticket(ticket: &DspPayload, current_subject_version: u64) -> bool {
+    ticket.version() < current_subject_version
 }
 
 /// 判定顺序（Java `DspVerifyController.verify` 逐条同序）：
@@ -204,7 +212,7 @@ mod tests {
     }
 
     fn valid_payload(exp: i64) -> String {
-        format!("uid=42&exp={exp}")
+        format!("uid=42&exp={exp}&ver=0")
     }
 
     #[test]

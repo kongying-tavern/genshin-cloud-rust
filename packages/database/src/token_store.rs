@@ -74,6 +74,13 @@ pub trait TokenStore: Send + Sync + std::fmt::Debug {
     /// 吊销该用户的全部会话（登出全部 / 踢人 / 降权 / 改密 / 删号）。
     async fn revoke_all(&self, subject_id: i64) -> Result<()>;
 
+    /// 主体的当前会话版本锚点（从未吊销过 = 0；吊销全部 +1）。
+    ///
+    /// 用途：DSP 凭证签发时盖戳、校验时判旧（round-13：吊销通道对 CDN 凭证
+    /// 生效——降权 / 踢人 / 改密前签发的票据在校验段按已吊销拒绝，不再活到
+    /// exp）。
+    async fn subject_version(&self, subject_id: i64) -> Result<u64>;
+
     /// 回收已过期的会话行，返回删除的行数（round-13 P2）。
     ///
     /// 会话行按发签增长（30 分钟节奏的 access + 每次 login/refresh 一条
@@ -299,12 +306,13 @@ impl TokenStore for PgTokenStore {
             return Ok(false);
         }
         let now = chrono::Utc::now();
+        let version = self.current_version(subject_id).await?;
         let row = SessionRow {
             id: jti,
             subject_id: subject_id.to_string(),
             active_roles: Vec::new(),
             context: Some(serde_json::json!({ "kind": "access", "vo": payload })),
-            version: self.current_version(subject_id).await?,
+            version,
             expires_at: now + chrono::Duration::from_std(ttl).context("ttl out of range")?,
             created_at: now,
         };
@@ -312,6 +320,17 @@ impl TokenStore for PgTokenStore {
             .save_session(&row)
             .await
             .context("save access session failed")?;
+        // TOCTOU 收紧（round-13）：读到旧锚点 → 吊销事务提交 → 本行带着旧版本
+        // 落库的窗口。保存后复检锚点；已推进则删掉本行并报错——签发路径按
+        // fail-closed 把本次签发整单判负（宁可让用户重登，也不留一张带着
+        // 旧版本、`get_access` 又不校验版本的活会话）。
+        if self.current_version(subject_id).await? > version {
+            use kirino::rbac::store::persistence::PersistentSessionStore as _;
+            let _ = self.sessions.delete_session(jti).await;
+            return Err(anyhow::anyhow!(
+                "subject version advanced during session save; issuance aborted"
+            ));
+        }
         Ok(true)
     }
 
@@ -421,6 +440,10 @@ impl TokenStore for PgTokenStore {
         Ok(())
     }
 
+    async fn subject_version(&self, subject_id: i64) -> Result<u64> {
+        self.current_version(subject_id).await
+    }
+
     async fn sweep_expired(&self) -> Result<u64> {
         use kirino::auth::store::ConsumableStore;
         use kirino::rbac::store::persistence::PersistentSessionStore;
@@ -500,6 +523,10 @@ impl TokenStore for UnconfiguredTokenStore {
     async fn revoke_all(&self, _subject_id: i64) -> Result<()> {
         Err(anyhow::anyhow!("session store is not configured"))
     }
+
+    async fn subject_version(&self, _subject_id: i64) -> Result<u64> {
+        Err(anyhow::anyhow!("session store is not configured"))
+    }
 }
 // ── 进程内参考实现 ─────────────────────────────────────────────────────────
 
@@ -515,6 +542,9 @@ struct MemoryEntry {
 /// 单进程实现：`HashMap` + 互斥锁，`claim_refresh` 在锁内取走，天然原子。
 pub struct InMemoryTokenStore {
     entries: Mutex<HashMap<String, MemoryEntry>>,
+    /// 会话版本锚点：revoke_all 递增，与 PG 的 `kirino_subject_versions` 同语义
+    /// （粒度是全局而非按主体，但吊销判定语义一致：旧版本凭证一律拒绝）。
+    version_anchor: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for InMemoryTokenStore {
@@ -535,6 +565,7 @@ impl InMemoryTokenStore {
     pub fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            version_anchor: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -641,7 +672,17 @@ impl TokenStore for InMemoryTokenStore {
         let refresh_prefix = format!("jwt:refresh:{subject_id}:");
         self.lock()
             .retain(|key, _| !key.starts_with(&access_prefix) && !key.starts_with(&refresh_prefix));
+        // 版本锚点推进（与 PG 的 end_sessions_and_bump_version 同语义）：
+        // 旧版本签发的 DSP 凭证在校验段按已吊销处理。
+        self.version_anchor
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
+    }
+
+    async fn subject_version(&self, _subject_id: i64) -> Result<u64> {
+        Ok(self
+            .version_anchor
+            .load(std::sync::atomic::Ordering::Acquire))
     }
 
     async fn sweep_expired(&self) -> Result<u64> {

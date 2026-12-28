@@ -297,6 +297,10 @@ impl _database::TokenStore for UnavailableStore {
     async fn revoke_all(&self, _subject_id: i64) -> anyhow::Result<()> {
         anyhow::bail!("unavailable")
     }
+
+    async fn subject_version(&self, _subject_id: i64) -> anyhow::Result<u64> {
+        anyhow::bail!("unavailable")
+    }
 }
 
 fn store_db(required: bool, pg: sea_orm::DatabaseConnection) -> _database::DatabaseConnectionMap {

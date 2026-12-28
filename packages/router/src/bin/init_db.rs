@@ -368,6 +368,42 @@ async fn check_schema_constraints(db: &sea_orm::DatabaseConnection, schema: &str
             println!("  drift    varchar 长度不符：{entry}");
         }
     }
+
+    // round-13：可空性核对（curated list）。Java 模型标 NOT NULL、Rust 实体建成
+    // 可空的 TEXT 列——共享库已经是 NOT NULL（no-op），全新库经迁移
+    // m20261228 收紧后亦然。清单随发现随扩。
+    let mut not_null_missing: Vec<String> = Vec::new();
+    for (table, column) in _migration::EXPECTED_NOT_NULL_COLUMNS {
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT is_nullable FROM information_schema.columns              WHERE table_schema = $1 AND table_name = $2 AND column_name = $3",
+            [schema.into(), (*table).into(), (*column).into()],
+        );
+        let is_nullable: Option<String> = db
+            .query_one_raw(stmt)
+            .await?
+            .and_then(|row| row.try_get::<Option<String>>("", "is_nullable").ok())
+            .flatten();
+        match is_nullable.as_deref() {
+            Some("NO") => {},
+            Some(other) => {
+                not_null_missing.push(format!("{table}.{column} (is_nullable = {other:?})"));
+            },
+            None => not_null_missing.push(format!("{table}.{column} (column not found)")),
+        }
+    }
+    if not_null_missing.is_empty() {
+        println!(
+            "  ok       可空性：{} 列全部 NOT NULL",
+            _migration::EXPECTED_NOT_NULL_COLUMNS.len()
+        );
+    } else {
+        drift = true;
+        println!("  drift    可空性不符（须 NOT NULL）：");
+        for entry in &not_null_missing {
+            println!("      - {entry}");
+        }
+    }
     Ok(drift)
 }
 

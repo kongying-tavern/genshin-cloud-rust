@@ -44,7 +44,12 @@ pub struct Issued {
 /// 权威检查在 [`DspConfig::from_lookup`]（启动期一次判掉空值、密钥长度、有效期
 /// 上限）；这里对 uid / exp 再判一遍是为了「绕过启动期校验构造出来的配置」也挡得住
 /// ——签发失败会被调用方降级成一条 warn，是整条链路上最不该靠日志兜底的地方。
-pub fn issue(config: &DspConfig, uid: i64, now_epoch_seconds: i64) -> Result<Issued, String> {
+pub fn issue(
+    config: &DspConfig,
+    uid: i64,
+    subject_version: u64,
+    now_epoch_seconds: i64,
+) -> Result<Issued, String> {
     // 它同时是 Cookie 的 Max-Age，所以这个守卫也顺带保住了「浏览器不会当场丢弃 Cookie」。
     let expiry_seconds = config.signing_expiry_seconds;
     if expiry_seconds <= 0 {
@@ -56,7 +61,9 @@ pub fn issue(config: &DspConfig, uid: i64, now_epoch_seconds: i64) -> Result<Iss
     let expire_at = now_epoch_seconds
         .checked_add(expiry_seconds)
         .ok_or_else(|| format!("exp overflow: {now_epoch_seconds} + {expiry_seconds}"))?;
-    let payload = DspPayload::of(uid, expire_at)?;
+    // 会话版本锚点进 payload（round-13）：吊销全部后锚点推进，旧凭证在校验段
+    // 被拒——降权 / 踢人 / 改密不再留下一张活到 exp 的 CDN 凭证。
+    let payload = DspPayload::of(uid, expire_at, subject_version)?;
     let payload_text = payload.serialize();
     // 第一段待签串就是 payload 本身（没有前缀）：
     // Sign = HMAC-SHA256(secretKey, <Payload cookie 的值>)，可用 openssl 手工复现。
@@ -190,20 +197,20 @@ mod tests {
     #[test]
     fn issue_produces_reproducible_signature_and_two_cookies() {
         let config = config_with(&[]);
-        let issued = issue(&config, 42, NOW).expect("issue");
-        assert_eq!(issued.payload_text, "uid=42&exp=1700003600");
+        let issued = issue(&config, 42, 0, NOW).expect("issue");
+        assert_eq!(issued.payload_text, "uid=42&exp=1700003600&ver=0");
         assert_eq!(issued.payload.uid(), 42);
         assert_eq!(issued.payload.expire_at(), NOW + 3600);
         assert_eq!(
             issued.signature,
-            protocol::sign(KEY, "uid=42&exp=1700003600"),
+            protocol::sign(KEY, "uid=42&exp=1700003600&ver=0"),
         );
         assert_eq!(issued.trace_tag, protocol::trace_tag(KEY, 42));
         assert_eq!(
             issued.set_cookie_headers,
             [
                 format!("gcs_Sign={}; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Lax", issued.signature),
-                "gcs_Payload=uid=42&exp=1700003600; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Lax".to_string(),
+                "gcs_Payload=uid=42&exp=1700003600&ver=0; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Lax".to_string(),
             ]
         );
     }
@@ -212,12 +219,12 @@ mod tests {
     #[test]
     fn issue_rejects_out_of_range_uid() {
         let config = config_with(&[]);
-        assert!(issue(&config, 0, NOW).is_err());
-        assert!(issue(&config, -7, NOW).is_err());
-        assert!(issue(&config, protocol::MAX_SAFE_INTEGER + 1, NOW).is_err());
-        assert!(issue(&config, protocol::MAX_SAFE_INTEGER, NOW).is_ok());
+        assert!(issue(&config, 0, 0, NOW).is_err());
+        assert!(issue(&config, -7, 0, NOW).is_err());
+        assert!(issue(&config, protocol::MAX_SAFE_INTEGER + 1, 0, NOW).is_err());
+        assert!(issue(&config, protocol::MAX_SAFE_INTEGER, 0, NOW).is_ok());
         // now 大到 exp 溢出：不 panic，按错误返回
-        assert!(issue(&config, 1, i64::MAX).is_err());
+        assert!(issue(&config, 1, 0, i64::MAX).is_err());
     }
 
     /// Set-Cookie 拼装：Domain 空 / 非空、Secure 与 HttpOnly 开关、SameSite 取值。
@@ -265,7 +272,7 @@ mod tests {
     #[test]
     fn issue_action_model_carries_sign_exp_and_trace_tag() {
         let config = config_with(&[]);
-        let issued = issue(&config, 42, NOW).expect("issue");
+        let issued = issue(&config, 42, 0, NOW).expect("issue");
         let ip: SocketAddr = "203.0.113.7:443".parse().expect("ip");
         let model = issue_action_model(42, ip, "ua-test", &issued);
 
