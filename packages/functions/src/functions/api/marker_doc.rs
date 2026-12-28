@@ -148,7 +148,13 @@ async fn marker_result(db: &DatabaseConnectionMap) -> Result<Vec<ResultEntry>> {
                                 super::marker::model_to_vo_doc(m, &item_map, Some(&linkage_map))
                             })
                             .collect();
-                        let (compressed, md5_hex) = serialize_compress_md5(&vos)?;
+                        // JSON 序列化 + gzip + md5 是对整页 VO 的纯 CPU 尾巴
+                        //（数千行），放 blocking 池，别占住 tokio worker
+                        //（round-13 P3）。
+                        let (compressed, md5_hex) =
+                            tokio::task::spawn_blocking(move || serialize_compress_md5(&vos))
+                                .await
+                                .map_err(|e| anyhow::anyhow!("page encode task failed: {e}"))??;
                         Ok(CachedPage {
                             md5: md5_hex,
                             time: chrono::Utc::now().timestamp_millis(),
@@ -173,7 +179,11 @@ async fn marker_result(db: &DatabaseConnectionMap) -> Result<Vec<ResultEntry>> {
                         .iter()
                         .map(|m| super::marker::model_to_vo_doc(m, &item_map, Some(&linkage_map)))
                         .collect();
-                    let (compressed, md5_hex) = serialize_compress_md5(&vos)?;
+                    // 纯 CPU 编码尾巴放 blocking 池（round-13 P3，同上）。
+                    let (compressed, md5_hex) =
+                        tokio::task::spawn_blocking(move || serialize_compress_md5(&vos))
+                            .await
+                            .map_err(|e| anyhow::anyhow!("page encode task failed: {e}"))??;
                     Ok(CachedPage {
                         md5: md5_hex,
                         time: chrono::Utc::now().timestamp_millis(),
@@ -821,7 +831,11 @@ pub async fn list_markers_bytes(
         }
     }
 
-    gzip(&encode_marker_vo_list(&vos, &users))
+    // 全量 10 万行 VO 的 protobuf 编码 + gzip 是纯 CPU 尾巴（数十 MB 中间
+    // 分配），放 blocking 池，避免占住 tokio worker（round-13 P3）。
+    tokio::task::spawn_blocking(move || gzip(&encode_marker_vo_list(&vos, &users)))
+        .await
+        .map_err(|e| anyhow::anyhow!("list_markers encode task failed: {e}"))?
 }
 
 #[cfg(test)]

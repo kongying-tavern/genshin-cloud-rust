@@ -39,6 +39,8 @@ mod m20261215_000002_schema_parity;
 mod m20261216_000001_widen_audit_ip;
 mod m20261216_000002_business_key_uniques;
 mod m20261224_000001_session_store_tables;
+mod m20261228_000001_marker_content_not_null;
+pub use m20261228_000001_marker_content_not_null::EXPECTED_NOT_NULL_COLUMNS;
 
 pub use m20261215_000001_align_constraints::{DEFERRED_UNIQUE_INDEXES, EXPECTED_UNIQUE_INDEXES};
 pub use m20261215_000002_schema_parity::{
@@ -122,6 +124,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261216_000001_widen_audit_ip::Migration),
             Box::new(m20261216_000002_business_key_uniques::Migration),
             Box::new(m20261224_000001_session_store_tables::Migration),
+            Box::new(m20261228_000001_marker_content_not_null::Migration),
         ]
     }
 }

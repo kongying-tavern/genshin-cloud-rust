@@ -1460,6 +1460,44 @@ Everything left over from the third-round audit, fixed or registered:
     are included. That is the tree contract the frontend relies on
     (`typeManager` asks with `[-1]`).
 
+## 2026-12-25 seventh fix wave (round-thirteen blind review)
+
+The round-thirteen blind review (over the 2026-12-24 Redis-free / PG TokenStore /
+DSP architecture) found zero P1s. Both P2s were monotonic-growth slow burns and
+are closed here:
+
+- **Expired session sweeps** (P2). `rbac_sessions` / `oauth_refresh_tokens` only
+  grew: no read path deletes expired rows, and anonymous `client_credentials`
+  left two never-claimable rows per grant (the response has no `refresh_token`
+  and the refresh endpoint rejects sub=0). The composition root now runs a
+  periodic task (first pass 1 minute after start, then hourly, exiting on the
+  shutdown signal) calling `TokenStore::sweep_expired()` (PG uses Kirino's
+  `cleanup_expired` / `sweep(now)`; the in-process store drops expired entries);
+  `client_credentials` now writes the access session only.
+- **Result-cache single-flight locks no longer keyed by epoch** (P2).
+  `COMPUTE_LOCKS` was keyed by the epoch-prefixed cache key, and the epoch
+  advances on every content write — so the first read after each write created
+  a fresh set of never-removed lock entries (a memory leak proportional to
+  writes). The lock key is back to the unprefixed logical key (bounded
+  cardinality; the epoch re-checks still hold).
+- **Two new per-IP rate limits**: the `/cdn` proxy
+  (`CDN_RATE_LIMIT_PER_MINUTE`, default 300) and `POST /dsp/verify`
+  (`DSP_VERIFY_RATE_LIMIT_PER_MINUTE`, default 300) — both unauthenticated and
+  outside the `api/mod.rs` rate-limit layer (`nest_service` / DSP route).
+- **Image-proxy port restriction**: the allow-list still matches by host, but
+  explicit ports are limited to the scheme defaults (http:80 / https:443).
+- **Per-account login throttle** (anti-password-spraying): 10 credential
+  failures for one username within 15 minutes are rejected with the same
+  "Bad password" text regardless of source IP; a success clears the counter
+  and internal failures do not count.
+- **Small fixes**: `Host`-derived 302 `Location` is validated as host[:port]
+  before use; `init_db` requires an explicit `INIT_ADMIN_PASSWORD` (the built-in
+  `admin123` default is gone); the migration CLI takes a session advisory lock
+  before mutating subcommands; concurrent 23505 on archive/invitation/link
+  writes map to the business message; the archive page cache is byte-weighted
+  (256 MiB); three `marker_doc` encode tails moved to `spawn_blocking`; two
+  DSP deny strings now match the Java branch.
+
 ## Follow-ups
 
 - Remaining gap items live in the iteration backlog (root `PLAN.md`) and

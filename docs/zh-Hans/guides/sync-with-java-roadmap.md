@@ -1195,6 +1195,36 @@ Visitor / MapUser 隐去 `qq` / `phone` / `remark`；公告有效期解析失败
 并拒绝非回环 `DB_HOST`，除非 `GCS_TEST_ALLOW_REMOTE=true`）；`tag` / `item_type_link` /
 `item_area_public` / `tag_type_link` 加部分唯一索引。
 
+## 2026-12-25 第七波修复（第十三轮盲审）
+
+第十三轮盲审（对 2026-12-24 无 Redis / PG TokenStore / DSP 新架构的盲扫）零 P1，
+两条 P2 均为「只增不减」的慢烧项，本波闭环：
+
+- **会话表过期清理**（P2）。`rbac_sessions` / `oauth_refresh_tokens` 只增不减：
+  无任何读路径会删过期行，匿名 `client_credentials` 每次发签还固定留下两行永
+  不可认领的记录（响应不带 `refresh_token`、refresh 端点对 sub=0 直接拒绝）。
+  现在组合根起一个周期任务（启动 1 分钟后首轮，此后每小时，停机即退出）调用
+  `TokenStore::sweep_expired()`（PG 走 Kirino 的 `cleanup_expired` /
+  `sweep(now)`，进程内实现按过期点清表）；`client_credentials` 只写 access 会话。
+- **结果缓存单飞锁不再按 epoch 取键**（P2）。`COMPUTE_LOCKS` 的键原是带 epoch
+  前缀的缓存键，而 epoch 随每次内容写入推进——每次写后的首轮读都会在新前缀下
+  建一批永不回收的锁条目（按写入量单调增长的内存泄漏）。锁键改回不带前缀的
+  逻辑键（基数有界；epoch 复查仍在，语义不变）。
+- **新增两个每 IP 限流**：`/cdn` 代理（`CDN_RATE_LIMIT_PER_MINUTE`，默认 300）
+  与 `POST /dsp/verify`（`DSP_VERIFY_RATE_LIMIT_PER_MINUTE`，默认 300）——两者
+  都未鉴权可达、`nest_service` 与 DSP 路由都在 `api/mod.rs` 的限流层之外。
+- **图片代理端口收紧**：白名单仍按 host 匹配，但只放行 scheme 默认端口
+  （http:80 / https:443），白名单站的任意端口不再可被 `/cdn` 代理访问。
+- **登录按账号维度限流**（防分布式喷洒）：同一登录名 15 分钟内累计凭据失败
+  ≥ 10 次即按「密码错误」同文案拒绝，不论来源 IP；成功登录清零，内部故障
+  不计入。
+- **小修**：`Host` 头拼 302 Location 前做 host[:port] 形态校验；`init_db`
+  播种 dev 管理员必须显式设置 `INIT_ADMIN_PASSWORD`（拒绝内置 `admin123`）；
+  迁移 CLI 在建表类子命令前取会话级咨询锁串行化并发 `up`；档案/邀请/关联写入
+  的并发 23505 统一映射为业务文案；档案页缓存的容量改为按字节加权（256 MiB）；
+  `marker_doc` 三处全量编码尾巴挪进 `spawn_blocking`；DSP 两条拒因文案对齐
+  Java 分支。
+
 ## 跟进事项
 
 - 上述差距项排入迭代 backlog（见根目录 `PLAN.md`），

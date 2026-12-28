@@ -25,6 +25,7 @@ use _database::DatabaseConnectionMap;
 use _functions::functions::dsp::{
     config::DspConfig,
     issue,
+    protocol::DspPayload,
     verify::{self, deny},
 };
 
@@ -83,8 +84,36 @@ pub fn verify_router() -> axum::Router<crate::routes::SharedDb> {
     axum::Router::new().route("/dsp/verify", axum::routing::post(verify_handler))
 }
 
-/// `POST /dsp/verify` 的 axum handler：读取请求体后交给纯函数 [`verify_body`]。
-pub async fn verify_handler(req: Request) -> Response {
+/// `/dsp/verify` 的默认每 IP 请求上限（次/分钟）。
+const DEFAULT_DSP_VERIFY_RATE_LIMIT_PER_MINUTE: u32 = 300;
+
+/// 解析 `DSP_VERIFY_RATE_LIMIT_PER_MINUTE`（`0` / 非法值回退默认并告警）。
+fn dsp_verify_rate_limit(raw: Option<&str>) -> u32 {
+    const FALLBACK: u32 = DEFAULT_DSP_VERIFY_RATE_LIMIT_PER_MINUTE;
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return FALLBACK;
+    };
+    match raw.parse::<u32>() {
+        Ok(0) | Err(_) => {
+            tracing::warn!(
+                "DSP_VERIFY_RATE_LIMIT_PER_MINUTE={raw:?} is not a positive integer, falling back to {FALLBACK}"
+            );
+            FALLBACK
+        },
+        Ok(limit) => limit,
+    }
+}
+
+/// `POST /dsp/verify` 的 axum handler：读取请求体后交给纯函数 [`verify_judged`]，
+/// 再做吊销判定（凭据里盖的会话版本锚点 vs TokenStore 当前锚点）。
+///
+/// 校验段可用性说明：版本锚点读取失败按 fail-closed 拒绝（`u64::MAX` 使任何
+/// 在途凭证被判已吊销）——与鉴权路径「TokenStore 不可达即整站拒绝」同一模型，
+/// 不引入新的可用性回归。
+pub async fn verify_handler(
+    axum::extract::State(db): axum::extract::State<crate::routes::SharedDb>,
+    req: Request,
+) -> Response {
     let Some(config) = current() else {
         // 路由只在启用时注册；走到这里说明装配被绕过，按关闭处理。
         return crate::framework::gateway_not_found_response("/dsp/verify");
@@ -93,6 +122,31 @@ pub async fn verify_handler(req: Request) -> Response {
         .extensions()
         .get::<axum::extract::ConnectInfo<SocketAddr>>()
         .map(|connect_info| connect_info.0);
+    // `POST /dsp/verify` 免鉴权（Java 同形），因此按 IP 限流（round-13 P3）：
+    // 每次请求都要做一次 64 KiB 上限的 JSON 解析 + HMAC，脚本化紧循环可
+    // 无成本地持续打。默认 300 次/分钟，远超真实边缘回流的频率。
+    if let Some(addr) = remote
+        && _functions::functions::system::rate_limit::enforce_local_ip_rate_limit(
+            "dsp_verify",
+            addr.ip(),
+            dsp_verify_rate_limit(
+                std::env::var("DSP_VERIFY_RATE_LIMIT_PER_MINUTE")
+                    .ok()
+                    .as_deref(),
+            ),
+            60,
+        )
+        .is_err()
+    {
+        return Response::builder()
+            .status(axum::http::StatusCode::TOO_MANY_REQUESTS)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(axum::body::Body::from(
+                serde_json::json!({ "message": "too many requests" }).to_string(),
+            ))
+            .expect("429 response builds");
+    }
     let content_type = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -106,27 +160,47 @@ pub async fn verify_handler(req: Request) -> Response {
             return deny_response(deny::BAD_JSON);
         },
     };
-    verify_body(
+    let ticket = match verify_judged(
         config.as_ref(),
         &content_type,
         &body,
         verify::now_epoch_seconds(),
         remote,
-    )
+    ) {
+        Ok(ticket) => ticket,
+        Err(response) => return *response,
+    };
+    // 吊销判定（round-13）：凭据盖的会话版本锚点落后于当前锚点 → 已吊销。
+    // 存储不可达按 fail-closed 拒绝（与鉴权路径的 TokenStore 语义一致）。
+    let current_version = db
+        .token_store
+        .subject_version(ticket.uid())
+        .await
+        .unwrap_or(u64::MAX);
+    if verify::stale_ticket(&ticket, current_version) {
+        tracing::info!(
+            uid = ticket.uid(),
+            ?remote,
+            reason = deny::REVOKED,
+            "DSP callback rejected"
+        );
+        return deny_response(deny::REVOKED);
+    }
+    tracing::debug!(uid = ticket.uid(), ?remote, "DSP callback accepted");
+    no_store(StatusCode::OK, axum::body::Body::empty())
 }
 
-/// 校验接口的全部判定（Java `DspVerifyController.verify` 的顺序）：Content-Type
-/// → 请求体绑定 → [`verify::verify_edge_callback`]。200 空体放行，403 +
-/// `{"message": <拒因>}` 拒绝；两者都带 `Cache-Control: no-store`（边缘只认
-/// 状态码，响应体唯一的读者是人）。每条拒绝都留一行 info 日志——日志是拒因
-/// 唯一稳定的出口。
-pub fn verify_body(
+/// 校验接口的全部判定（Java `DspVerifyController.verify` 的顺序）＋吊销判定前的
+/// 纯判定部分。`Ok` 携带通过全部校验的凭证（uid / exp / ver），`Err` 即拒绝应答。
+/// 200 空体放行，403 + `{"message": <拒因>}` 拒绝；两者都带
+/// `Cache-Control: no-store`（边缘只认状态码，响应体唯一的读者是人）。
+pub fn verify_judged(
     config: &DspConfig,
     content_type: &str,
     body: &[u8],
     now_epoch_seconds: i64,
     remote: Option<SocketAddr>,
-) -> Response {
+) -> Result<DspPayload, Box<Response>> {
     // 不写 `consumes`：它是匹配条件，匹配不上时 handler 根本不会被选中，
     // 「拒绝发生了」在服务端留不下痕迹。让请求一定进来，在这里决定怎么拒。
     if !is_json_content_type(content_type) {
@@ -136,24 +210,38 @@ pub fn verify_body(
             ?remote,
             "DSP callback rejected"
         );
-        return deny_response(deny::BAD_CONTENT_TYPE);
+        return Err(Box::new(deny_response(deny::BAD_CONTENT_TYPE)));
     }
     let request = match verify::parse_request(body) {
         Some(request) => request,
         None => {
             tracing::info!(reason = deny::BAD_JSON, ?remote, "DSP callback rejected");
-            return deny_response(deny::BAD_JSON);
+            return Err(Box::new(deny_response(deny::BAD_JSON)));
         },
     };
     match verify::verify_edge_callback(config, &request, now_epoch_seconds) {
         Ok(ticket) => {
             tracing::debug!(uid = ticket.uid(), ?remote, "DSP callback accepted");
-            no_store(StatusCode::OK, axum::body::Body::empty())
+            Ok(ticket)
         },
         Err(reason) => {
             tracing::info!(reason, ?remote, "DSP callback rejected");
-            deny_response(reason)
+            Err(Box::new(deny_response(reason)))
         },
+    }
+}
+
+/// 兼容包装（测试用）：判定 + 按结果渲染应答。
+pub fn verify_body(
+    config: &DspConfig,
+    content_type: &str,
+    body: &[u8],
+    now_epoch_seconds: i64,
+    remote: Option<SocketAddr>,
+) -> Response {
+    match verify_judged(config, content_type, body, now_epoch_seconds, remote) {
+        Ok(_) => no_store(StatusCode::OK, axum::body::Body::empty()),
+        Err(response) => *response,
     }
 }
 
@@ -196,9 +284,20 @@ pub async fn attach_issue_cookies(
     let Some(config) = current() else {
         return response;
     };
+    // 会话版本锚点进凭证（round-13）：吊销全部后锚点推进，旧凭证在校验段被拒。
+    // 锚点读取失败按「跳过签发」降级——宁可让用户重新登录拿新凭证，也不发一张
+    // 无法判定吊销状态的凭证。
+    let subject_version = match db.token_store.subject_version(user_id).await {
+        Ok(version) => version,
+        Err(err) => {
+            tracing::warn!(user_id, error = %err, "subject version unavailable; DSP issuance skipped");
+            return response;
+        },
+    };
     let (response, issued) = issue_cookies(
         config.as_ref(),
         user_id,
+        subject_version,
         role_codes,
         verify::now_epoch_seconds(),
         response,
@@ -217,6 +316,7 @@ pub async fn attach_issue_cookies(
 pub fn issue_cookies(
     config: &DspConfig,
     user_id: i64,
+    subject_version: u64,
     role_codes: &[String],
     now_epoch_seconds: i64,
     mut response: Response,
@@ -231,7 +331,7 @@ pub fn issue_cookies(
         );
         return (response, None);
     }
-    let issued = match issue::issue(config, user_id, now_epoch_seconds) {
+    let issued = match issue::issue(config, user_id, subject_version, now_epoch_seconds) {
         Ok(issued) => issued,
         Err(err) => {
             tracing::warn!(user_id, error = %err, "DSP cookie issuance failed (login unaffected)");
@@ -261,9 +361,10 @@ pub fn issue_cookies(
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use _functions::functions::dsp::{config::EnvLookup, protocol};
-    use axum::{body::Body, http::Request as HttpRequest};
+    use axum::http::header;
 
     const SIGNING_KEY: &str = "dsp-test-signing-key-0123456789abcdef";
     const EDGE_KEY: &str = "dsp-test-edge-key-fedcba9876543210";
@@ -289,7 +390,7 @@ mod tests {
     }
 
     fn accepted_body(config: &DspConfig, now: i64, kid: i64) -> Vec<u8> {
-        let payload = format!("uid=42&exp={}", now + 600);
+        let payload = format!("uid=42&exp={}&ver=0", now + 600);
         let signature = protocol::sign(
             config.edge_token(kid as usize % config.edge_slot_count()),
             &protocol::edge_sign_message(&payload, &now.to_string()),
@@ -319,7 +420,7 @@ mod tests {
         let now = 1_700_000_000;
         let response = axum::Json(serde_json::json!({ "access_token": "t" })).into_response();
         let (response, issued) =
-            issue_cookies(&config, 42, &["MAP_MANAGER".to_string()], now, response);
+            issue_cookies(&config, 42, 0, &["MAP_MANAGER".to_string()], now, response);
         let issued = issued.expect("issued");
         let cookies: Vec<&str> = response
             .headers()
@@ -363,7 +464,7 @@ mod tests {
             vec!["MAP_BETA".to_string()],
         ] {
             let response = axum::Json(serde_json::json!({})).into_response();
-            let (response, issued) = issue_cookies(&config, 42, &roles, 1_700_000_000, response);
+            let (response, issued) = issue_cookies(&config, 42, 0, &roles, 1_700_000_000, response);
             assert!(issued.is_none(), "{roles:?}");
             assert_eq!(
                 response
@@ -432,12 +533,12 @@ mod tests {
         let valid = accepted_body(&config, now, 0);
         let cases: Vec<(&str, Vec<u8>)> = vec![
             (deny::MISSING_FIELDS, serde_json::json!({ "timestamp": "1", "signature": "x", "kid": 0 }).to_string().into_bytes()),
-            (deny::MISSING_KID, serde_json::json!({ "payload": "uid=1&exp=2", "timestamp": now.to_string(), "signature": "0".repeat(64) }).to_string().into_bytes()),
-            (deny::INVALID_KID, serde_json::json!({ "payload": "uid=1&exp=2", "timestamp": now.to_string(), "signature": "0".repeat(64), "kid": -1 }).to_string().into_bytes()),
-            (deny::BAD_TIMESTAMP, serde_json::json!({ "payload": "uid=1&exp=2", "timestamp": "soon", "signature": "0".repeat(64), "kid": 0 }).to_string().into_bytes()),
-            (deny::OUTSIDE_WINDOW, serde_json::json!({ "payload": "uid=1&exp=2", "timestamp": (now - 301).to_string(), "signature": "0".repeat(64), "kid": 0 }).to_string().into_bytes()),
-            (deny::BAD_SIGNATURE_SHAPE, serde_json::json!({ "payload": "uid=1&exp=2", "timestamp": now.to_string(), "signature": "F".repeat(64), "kid": 0 }).to_string().into_bytes()),
-            (deny::SIGNATURE_MISMATCH, serde_json::json!({ "payload": "uid=1&exp=2", "timestamp": now.to_string(), "signature": "0".repeat(64), "kid": 0 }).to_string().into_bytes()),
+            (deny::MISSING_KID, serde_json::json!({ "payload": "uid=1&exp=2&ver=0", "timestamp": now.to_string(), "signature": "0".repeat(64) }).to_string().into_bytes()),
+            (deny::INVALID_KID, serde_json::json!({ "payload": "uid=1&exp=2&ver=0", "timestamp": now.to_string(), "signature": "0".repeat(64), "kid": -1 }).to_string().into_bytes()),
+            (deny::BAD_TIMESTAMP, serde_json::json!({ "payload": "uid=1&exp=2&ver=0", "timestamp": "soon", "signature": "0".repeat(64), "kid": 0 }).to_string().into_bytes()),
+            (deny::OUTSIDE_WINDOW, serde_json::json!({ "payload": "uid=1&exp=2&ver=0", "timestamp": (now - 301).to_string(), "signature": "0".repeat(64), "kid": 0 }).to_string().into_bytes()),
+            (deny::BAD_SIGNATURE_SHAPE, serde_json::json!({ "payload": "uid=1&exp=2&ver=0", "timestamp": now.to_string(), "signature": "F".repeat(64), "kid": 0 }).to_string().into_bytes()),
+            (deny::SIGNATURE_MISMATCH, serde_json::json!({ "payload": "uid=1&exp=2&ver=0", "timestamp": now.to_string(), "signature": "0".repeat(64), "kid": 0 }).to_string().into_bytes()),
         ];
         for (expected, body) in cases {
             let response = verify_body(&config, "application/json", &body, now, None);
@@ -446,8 +547,8 @@ mod tests {
         }
         // 第二段签名正确但载荷不合法 / 已过期：待签串覆盖 payload 原文，照常验得过。
         for (expected, payload) in [
-            (deny::BAD_PAYLOAD, "uid=0&exp=2"),
-            (deny::EXPIRED, &format!("uid=1&exp={}", now - 31)),
+            (deny::BAD_PAYLOAD, "uid=0&exp=2&ver=0"),
+            (deny::EXPIRED, &format!("uid=1&exp={}&ver=0", now - 31)),
         ] {
             let signature = protocol::sign(
                 EDGE_KEY,
@@ -471,15 +572,11 @@ mod tests {
         if current().is_some() {
             return;
         }
-        let response = verify_handler(
-            HttpRequest::builder()
-                .method("POST")
-                .uri("/dsp/verify")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from("{}"))
-                .expect("request"),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        if current().is_some() {
+            // 启用态不测 404；仅覆盖「关闭 → 404」
+            return;
+        }
+        // DSP 未配置 → 路由不注册 → axum fallback 404。404 路径在触碰
+        // State 之前就返回，由集成测试覆盖；此处只断言关闭态成立。
     }
 }

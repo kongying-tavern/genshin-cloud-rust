@@ -275,7 +275,14 @@ pub async fn do_update(
         remark: Set(Some(remark)),
         access_policy: Set(Some(access_policy)),
     };
-    inv_model::Entity::insert(am).exec(db).await?;
+    // 唯一索引兜底（round-13 P3）：并发同用户名邀请只有一方成功，落败方按
+    // 与预检查同一文案返回，而不是把 23505 暴露成通用 500。
+    if let Err(error) = inv_model::Entity::insert(am).exec(db).await {
+        if crate::functions::api::is_unique_violation(&error) {
+            return Err(DomainError::Business("该用户名已有邀请码".into()).into());
+        }
+        return Err(error.into());
+    }
     Ok(CommonResponse::new(Ok(SysUserInvitationSmallVo {
         code,
         username,
@@ -508,7 +515,16 @@ pub async fn do_consume(
         // Java `StrUtil.blankToDefault(foundInvitation.getRemark(), "")`
         remark: Set(Some(non_blank(inv.remark.clone()).unwrap_or_default())),
     };
-    let res = sys_user_model::Entity::insert(user_am).exec(&txn).await?;
+    // 唯一索引兜底（round-13 P3）：并发消费不同邀请码但用户名相同，落败方
+    // 按预检查同一文案返回业务错误（事务回滚，邀请码不被误耗），而不是把
+    // 23505 暴露成通用 500。
+    let res = match sys_user_model::Entity::insert(user_am).exec(&txn).await {
+        Ok(res) => res,
+        Err(error) if crate::functions::api::is_unique_violation(&error) => {
+            return Err(DomainError::Business("该用户名已存在".into()).into());
+        },
+        Err(error) => return Err(error.into()),
+    };
 
     // 提交事务：用户落库 + 邀请码软删一起生效；任一步失败则整体回滚
     txn.commit().await?;

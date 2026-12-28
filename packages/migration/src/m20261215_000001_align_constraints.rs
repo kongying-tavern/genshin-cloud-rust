@@ -152,6 +152,35 @@ fn create_unique_index_sql(schema: &str, name: &str, table: &str, definition: &s
     format!(r#"CREATE UNIQUE INDEX IF NOT EXISTS "{name}" ON "{schema}"."{table}" {definition}"#)
 }
 
+/// 这六条唯一索引的**幂等去重预处理**（round-13 P3）：与 m20261216_000002 的
+/// 业务键索引共用同一模式——建索引前先把每组重复行软删（每组保留 id 最大的
+/// 一行）。共享库经核实无重复时 no-op；其他 Java 建立的库如有脏数据，
+/// 去重让迁移不再被唯一冲突整单阻断（round-13 P3）。
+const DEDUPE_PRE_PASS: &[(&str, &str, &str)] = &[
+    ("sys_user", "uq_sys_user_username_live", r#""username""#),
+    ("sys_user", "uq_sys_user_qq_live", r#""qq""#),
+    (
+        "sys_user_invitation",
+        "uq_sys_user_invitation_username_live",
+        r#""username""#,
+    ),
+    (
+        "sys_user_invitation",
+        "uq_sys_user_invitation_code_live",
+        r#""code""#,
+    ),
+    (
+        "oauth_client_details",
+        "uq_oauth_client_details_client_id_live",
+        r#""client_id""#,
+    ),
+    (
+        "sys_user_archive",
+        "uq_sys_user_archive_slot_live",
+        r#""user_id", "slot_index""#,
+    ),
+];
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
@@ -163,6 +192,23 @@ impl MigrationTrait for Migration {
         for (table, constraint) in INFERRED_FOREIGN_KEYS {
             conn.execute_unprepared(&format!(
                 r#"ALTER TABLE IF EXISTS "{schema}"."{table}" DROP CONSTRAINT IF EXISTS "{constraint}""#
+            ))
+            .await?;
+        }
+        // 幂等去重预处理（round-13 P3）：本迁移的六条部分唯一索引在任何
+        // Java 建立的库上都可能撞上存量重复（000002 的四条已有此守卫，
+        // 见 m20261216_000002 的说明）。
+        for (table, _name, key) in DEDUPE_PRE_PASS {
+            conn.execute_unprepared(&format!(
+                r#"UPDATE "{schema}"."{table}" SET "del_flag" = true
+                   WHERE "del_flag" = false AND "id" NOT IN (
+                       SELECT keep_id FROM (
+                           SELECT max("id") AS keep_id
+                           FROM "{schema}"."{table}"
+                           WHERE "del_flag" = false
+                           GROUP BY {key}
+                       ) AS keepers
+                   )"#
             ))
             .await?;
         }

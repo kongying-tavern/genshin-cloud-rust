@@ -38,7 +38,7 @@ use _utils::{errors::DomainError, jwt::AuthInfo};
 ///
 /// 并发「先查后插」的落败方靠它转成业务语义（round-9 P2：业务键已加部分唯一
 /// 索引），而不是把 23505 当成通用内部错误回 `请求失败`。
-pub(super) fn is_unique_violation(error: &sea_orm::DbErr) -> bool {
+pub(crate) fn is_unique_violation(error: &sea_orm::DbErr) -> bool {
     let text = error.to_string();
     text.contains("23505")
         || text.contains("duplicate key value violates unique constraint")

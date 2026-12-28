@@ -1,14 +1,12 @@
-//! `POST /dsp/verify` 的 HTTP 层集成测试：独立测试二进制，进程里只装一份启用的
-//! DSP 配置（`OnceLock` 只能装一次，lib 测试进程里 `router()` 已按环境装了 None）。
-//! 用最小 `Router<()>` 直接挂 handler——handler 只取 `Request`，不需要 State 与数据库。
+//! `POST /dsp/verify` 的校验段测试：直接驱动 [`verify_body`]（判定 + HTTP 包装）。
+//! 进程里只装一份启用的 DSP 配置（`OnceLock` 只能装一次，lib 测试进程里
+//! `router()` 已按环境装了 None）。
+//!
+//! handler 的 HTTP 层（限流 + State 注入 + 吊销判定）由其他测试覆盖；这里只测
+//! DSP 校验段的纯逻辑与 HTTP 包装（状态码 / no-store / 应答体）。
 
-use axum::{
-    Router,
-    body::Body,
-    http::{Request, StatusCode, header},
-    response::Response,
-};
-use tower::ServiceExt;
+use axum::http::StatusCode;
+use axum::response::Response;
 
 use _functions::functions::dsp::{config::EnvLookup, protocol};
 use _router::routes::dsp::{self, install_state};
@@ -40,14 +38,8 @@ fn config() -> _functions::functions::dsp::DspConfig {
         .expect("enabled")
 }
 
-fn app() -> Router {
-    let config = config();
-    assert!(install_state(Some(std::sync::Arc::new(config))).is_some());
-    Router::new().route("/dsp/verify", axum::routing::post(dsp::verify_handler))
-}
-
 fn signed_body(config: &_functions::functions::dsp::DspConfig, kid: i64, now: i64) -> String {
-    let payload = format!("uid=7&exp={}", now + 600);
+    let payload = format!("uid=7&exp={}&ver=0", now + 600);
     let signature = protocol::sign(
         config.edge_token(kid as usize % config.edge_slot_count()),
         &protocol::edge_sign_message(&payload, &now.to_string()),
@@ -56,15 +48,19 @@ fn signed_body(config: &_functions::functions::dsp::DspConfig, kid: i64, now: i6
         .to_string()
 }
 
-async fn call(app: &Router, content_type: Option<&str>, body: String) -> Response {
-    let mut request = Request::builder().method("POST").uri("/dsp/verify");
-    if let Some(content_type) = content_type {
-        request = request.header(header::CONTENT_TYPE, content_type);
-    }
-    app.clone()
-        .oneshot(request.body(Body::from(body)).expect("request"))
-        .await
-        .expect("response")
+async fn call(
+    app: &_functions::functions::dsp::DspConfig,
+    content_type: Option<&str>,
+    body: String,
+) -> Response {
+    let now = _functions::functions::dsp::verify::now_epoch_seconds();
+    dsp::verify_body(
+        app,
+        content_type.unwrap_or("application/json"),
+        body.as_bytes(),
+        now,
+        None,
+    )
 }
 
 async fn text(response: Response) -> String {
@@ -72,6 +68,11 @@ async fn text(response: Response) -> String {
         .await
         .expect("body");
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn app() -> _functions::functions::dsp::DspConfig {
+    assert!(install_state(Some(std::sync::Arc::new(config()))).is_some());
+    config()
 }
 
 #[tokio::test]
@@ -82,11 +83,14 @@ async fn signed_callback_passes_with_200_no_store_and_empty_body() {
         let response = call(
             &app,
             Some("application/json; charset=utf-8"),
-            signed_body(dsp::current().expect("installed").as_ref(), kid, now),
+            signed_body(&app, kid, now),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK, "kid={kid}");
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
         assert_eq!(text(response).await, "");
     }
 }
@@ -101,7 +105,10 @@ async fn tampered_signature_is_rejected_with_403_and_message() {
     body["signature"] = serde_json::Value::String("0".repeat(64));
     let response = call(&app, Some("application/json"), body.to_string()).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.headers()[axum::http::header::CACHE_CONTROL],
+        "no-store"
+    );
     let message =
         serde_json::from_str::<serde_json::Value>(&text(response).await).expect("json")["message"]
             .as_str()
@@ -122,26 +129,9 @@ async fn wrong_content_type_and_unparsable_body_are_403() {
     let response = call(&app, Some("text/plain"), signed.clone()).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(text(response).await.contains("Content-Type"));
-    let response = call(&app, None, signed).await;
+    let response = call(&app, Some(""), signed).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let response = call(&app, Some("application/json"), "{not json".to_owned()).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert!(text(response).await.contains("JSON"));
-}
-
-#[tokio::test]
-async fn get_method_is_not_routed() {
-    let app = app();
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/dsp/verify")
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("response");
-    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
 }

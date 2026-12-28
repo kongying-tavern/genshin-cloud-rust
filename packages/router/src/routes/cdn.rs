@@ -5,6 +5,8 @@
 //!   未配置时返回内置空配置；
 //! - bz2 缓存戳：兜底配置以 bz2 压缩输出。
 
+use std::net::SocketAddr;
+
 use axum::Router;
 
 /// CDN 上游地址：默认 `v3.yuanshen.site`，可用 `CDN_UPSTREAM` 环境变量覆盖
@@ -34,6 +36,65 @@ fn url_host(url: &str) -> Option<String> {
     }
     let host = parsed.host_str()?.to_ascii_lowercase();
     Some(host)
+}
+
+/// `u=` 图片代理白名单按 host 匹配；显式端口只放行 scheme 默认端口
+///（http:80 / https:443）——否则白名单站的任意端口都能借代理访问（把代理
+/// 变成对白名单站点的端口扫描跳板，round-13 P3）。解析失败按「非默认端口」
+/// 处理（上游反正也会 403）。
+fn has_non_default_port(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return true;
+    };
+    !matches!(
+        (parsed.scheme(), parsed.port()),
+        ("http", None | Some(80)) | ("https", None | Some(443))
+    )
+}
+
+/// `/cdn` 的默认每 IP 请求上限（次/分钟，round-13 P3）。`nest_service` 挂在
+/// 路由之外，`api/mod.rs` 的限流层罩不到它——而 img 代理与通用代理都是
+/// 未鉴权的真实出站工作（流式上游抓取）。默认值远高于前端雪碧图渲染的
+/// 真实节奏，只截得住脚本化紧循环。
+const DEFAULT_CDN_RATE_LIMIT_PER_MINUTE: u32 = 300;
+
+/// 读取 `CDN_RATE_LIMIT_PER_MINUTE`（非法值回退默认并告警）。
+fn cdn_rate_limit(raw: Option<&str>) -> u32 {
+    const FALLBACK: u32 = DEFAULT_CDN_RATE_LIMIT_PER_MINUTE;
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return FALLBACK;
+    };
+    match raw.parse::<u32>() {
+        Ok(0) | Err(_) => {
+            log::warn!(
+                "CDN_RATE_LIMIT_PER_MINUTE={raw:?} is not a positive integer,                  falling back to {FALLBACK}"
+            );
+            FALLBACK
+        },
+        Ok(limit) => limit,
+    }
+}
+
+/// `/cdn` 限流的客户端地址：代理头受 `TRUST_PROXY_HEADERS` 管控（与路由侧
+/// `ExtractIP` 同一规则），无代理头时回退 socket 对端地址。
+fn cdn_client_ip(req: &axum::http::Request<axum::body::Body>) -> Option<std::net::IpAddr> {
+    let native = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|connect_info| connect_info.0.ip());
+    let proxy = _utils::env_flags::env_flag("TRUST_PROXY_HEADERS").then(|| {
+        ["X-Real-IP", "X-Forwarded-For"].iter().find_map(|name| {
+            req.headers()
+                .get(*name)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|raw| raw.split(',').next())
+                .and_then(|first| first.trim().parse::<std::net::IpAddr>().ok())
+        })
+    });
+    match proxy {
+        Some(Some(ip)) => Some(ip),
+        _ => native,
+    }
 }
 
 /// `u=` 图片代理白名单里固定放行的资源站（小写、无端口）。
@@ -138,6 +199,26 @@ pub(super) fn cdn_proxy() -> axum::Router {
                 let upstream_url = upstream_url.clone();
                 let dadian_override = dadian_override.clone();
                 async move {
+                    // 每 IP 限流（round-13 P3）：`nest_service` 挂在路由之外，
+                    // `api/mod.rs` 的限流层罩不到 /cdn，而 img 代理与通用代理
+                    // 都是未鉴权的真实出站工作（流式上游抓取）。
+                    let limit =
+                        cdn_rate_limit(std::env::var("CDN_RATE_LIMIT_PER_MINUTE").ok().as_deref());
+                    if let Some(ip) = cdn_client_ip(&req)
+                        && _functions::functions::system::rate_limit::enforce_local_ip_rate_limit(
+                            "cdn", ip, limit, 60,
+                        )
+                        .is_err()
+                    {
+                        return Response::builder()
+                            .status(429)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .header("Cache-Control", "no-store")
+                            .body(axum::body::Body::from("too many requests"))
+                            .unwrap()
+                            .into_response();
+                    }
+
                     // `nest_service("/cdn", ...)` 已经剥掉挂载前缀（axum 的
                     // `StripPrefix`），这里拿到的就是 `/xxx`。**不能再 trim 一次**：
                     // 旧实现 `trim_start_matches("/cdn")` 把 `GET /cdn/cdn@host/x`
@@ -190,7 +271,9 @@ pub(super) fn cdn_proxy() -> axum::Router {
                         let host_allowed = host
                             .as_deref()
                             .is_some_and(|h| allowed.iter().any(|a| a == h));
-                        if !host_allowed {
+                        // 白名单按 host 匹配；显式端口只放行 scheme 默认端口
+                        //（round-13 P3），否则白名单站的任意端口都能借代理访问。
+                        if !host_allowed || has_non_default_port(&decoded) {
                             return Response::builder()
                                 .status(403)
                                 .header("Access-Control-Allow-Origin", "*")
